@@ -175,16 +175,18 @@ test("Chrome events about the user's Incognito tabs never reach agents", async (
 	check(!laneMsgs.some((m) => m.tab?.tabId === priv.id) && !JSON.stringify(sent).includes("private-event"), "no tabCreated/tabUpdated for the Incognito tab");
 });
 
-test.skip(
+test(
 	"a user's tab in a popup/app window is not announced to agents on tabs.onUpdated",
-	"bug: onUpdated only checks the Incognito flag, so popup/app-window tabs (hidden from hello and onCreated) leak to agents",
 	async () => {
 		const { fake, sent } = await boot({});
 		fake.addWindow({ id: 7, type: "popup" });
 		openLane(9224);
 		const pop = await chrome.tabs.create({ url: "https://popup-event.example", windowId: 7 });
-		for (const fn of chrome.tabs.onUpdated.fns) await fn(pop.id, { status: "complete" }, { ...fake.tabs.get(pop.id) });
+		const norm = await chrome.tabs.create({ url: "https://normal-update.example", windowId: 1 });
+		for (const tab of [pop, norm])
+			for (const fn of chrome.tabs.onUpdated.fns) await fn(tab.id, { status: "complete" }, { ...fake.tabs.get(tab.id) });
 		await sleep(5);
+		check(sent.some((m) => m.t === "lane" && m.msg?.t === "tabUpdated" && m.msg.tab?.tabId === norm.id), "control: the user's normal-window tab update is still shared");
 		check(!JSON.stringify(sent).includes("popup-event"), "the popup-window tab was announced to an agent");
 	},
 );
