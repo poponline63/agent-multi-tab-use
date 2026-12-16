@@ -56,13 +56,13 @@ Open the dashboard, go to **Agent setup**, pick a group, and click **Copy for ag
 
 Any MCP agent (Codex, OpenCode, Claude Code, Hermes, oh-my-pi, ...) can use `mcp/server.mjs` instead of writing CDP code. Node 22+, no dependencies. It claims a port on first use, keeps the agent's tabs in its own group, and releases the port when the agent exits.
 
-Tools: `browser_open`, `browser_read` (page text + numbered elements), `browser_click`, `browser_type`, `browser_screenshot`, `browser_eval`, `browser_tabs`, `browser_close`, `browser_claim`, `browser_release`.
+Tools: `browser_open`, `browser_read` (page text + numbered elements), `browser_click`, `browser_type`, `browser_screenshot`, `browser_eval`, `browser_tabs`, `browser_close`, `browser_claim`, `browser_release`. Start the MCP server with `AMTU_INCOGNITO=1` to use a separate Incognito-context lane when the extension toggle is ON and Chrome permits it.
 
 ```json
 { "command": "node", "args": ["<repo>/mcp/server.mjs"], "env": { "AMTU_AGENT": "codex", "AMTU_GROUP": "Codex" } }
 ```
 
-`AMTU_AGENT` names the agent (the process id is added, so two sessions never share a port), `AMTU_GROUP` is its Chrome tab group. Check it against your live Chrome with `node mcp/selfcheck.mjs`.
+`AMTU_AGENT` names the agent (the process id is added, so two sessions never share a port), `AMTU_GROUP` is its Chrome tab group, and optional `AMTU_INCOGNITO=1` asks for a separate Incognito lane. Check it against your live Chrome with `node mcp/selfcheck.mjs`.
 
 ### Raw API
 
@@ -119,7 +119,7 @@ Each port also serves the standard DevTools endpoints: `GET /json/version`, `GET
 - **Web pages can't use it.** Requests carrying a website's `Origin` are refused.
 - Requests must be addressed to `127.0.0.1` or `localhost` by name, which blocks DNS-rebinding tricks.
 - One browser connection at a time: while your Chrome is connected, another extension or profile can't take its place.
-- **Normal Chrome window only.** Agents open tabs only in your main normal Chrome window/profile. Incognito/private windows and other profiles are ignored, and requests aimed at them are refused and logged with a clear error. The extension manifest also sets `"incognito": "not_allowed"`.
+- **Normal Chrome window by default; Incognito opt-in.** Agents open tabs only in your main normal Chrome window/profile. The extension options page has an **Allow agents to use Incognito windows** toggle, **default OFF**. When OFF, incognito windows and other profiles are ignored and refused with a clear error. When the toggle is ON *and* you separately allow the extension in Incognito in Chrome (`chrome://extensions/?id=<id>` → Allow in Incognito), agents that explicitly ask for an Incognito lane (`"incognito": true` on `/claim`, or `AMTU_INCOGNITO=1` for the MCP server) get a separate Incognito context: normal and Incognito tabs/groups/RPCs never mix, and agents never see your own private tabs. If the toggle is ON but Chrome has not allowed Incognito, the options page shows step-by-step guidance and incognito stays blocked. The manifest uses `"incognito": "split"`.
 - Agents can't close your browser, grant site permissions, or switch your active tab.
 - **Any program on your PC can reach the ports while the app runs**, the same as Chrome's own `--remote-debugging-port`. Quit the app when you don't want agents in your browser.
 - Chrome shows a "started debugging this browser" bar on tabs agents control. That's expected.

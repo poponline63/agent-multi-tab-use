@@ -14,6 +14,11 @@ import { createInterface } from "node:readline";
 const HUB = process.env.AMTU_HUB || "http://127.0.0.1:9223";
 const AGENT = `${process.env.AMTU_AGENT || "mcp"}-${process.pid}`;
 const GROUP = process.env.AMTU_GROUP || "Agents";
+// Optional: AMTU_INCOGNITO=1 claims a separate Incognito-context lane instead of a
+// normal-window lane. Only works when the user turned ON "Allow agents to use
+// Incognito windows" in the extension options AND Chrome allowed the extension in
+// Incognito; otherwise the hub returns a clear refusal and nothing opens.
+const WANT_INCOGNITO = /^(1|true|yes|on)$/i.test(process.env.AMTU_INCOGNITO || "");
 const VERSION = (() => {
 	try {
 		return JSON.parse(readFileSync(new URL("../companion/package.json", import.meta.url), "utf8")).version;
@@ -58,14 +63,14 @@ async function hub(path, body) {
 
 async function claim() {
 	if (lease) return lease;
-	const r = await hub("/claim", { agent: AGENT, group: GROUP });
+	const r = await hub("/claim", { agent: AGENT, group: GROUP, ...(WANT_INCOGNITO ? { incognito: true } : {}) });
 	for (let i = 0; !r.ready && i < 30; i++) {
 		await sleep(500);
 		const { ports = [] } = await hub("/status");
 		r.ready = ports.find((p) => p.port === r.port)?.live;
 	}
 	if (!r.ready) throw new Error(`port ${r.port} never went live; check GET ${HUB}/status`);
-	lease = { port: r.port, cdpUrl: r.cdpUrl, group: r.group };
+	lease = { port: r.port, cdpUrl: r.cdpUrl, group: r.group, context: r.context || (WANT_INCOGNITO ? "incognito" : "normal") };
 	log("claimed", lease);
 	return lease;
 }
@@ -212,15 +217,15 @@ const target = { ref: { type: "integer", description: "Element number from brows
 
 const TOOLS = {
 	browser_claim: {
-		description: "Claim your own port in the user's real Chrome (done automatically by browser_open). Returns the port, CDP URL and tab group. Use the CDP URL directly if you prefer Playwright/Puppeteer.",
+		description: "Claim your own port in the user's real Chrome (done automatically by browser_open). Returns the port, CDP URL, tab group and context (normal or incognito). Use the CDP URL directly if you prefer Playwright/Puppeteer. Set AMTU_INCOGNITO=1 when starting this MCP server to claim a separate Incognito-context lane (only when the extension toggle is ON and Chrome allows it).",
 		inputSchema: { type: "object", properties: {} },
 		run: async () => {
 			const l = await claim();
-			return `port ${l.port}, cdpUrl ${l.cdpUrl}, tab group "${l.group}", agent "${AGENT}"`;
+			return `port ${l.port}, cdpUrl ${l.cdpUrl}, tab group "${l.group}", context "${l.context}", agent "${AGENT}"`;
 		},
 	},
 	browser_open: {
-		description: "Open a URL in the user's real, logged-in Chrome, in a new background tab in your own tab group (other agents cannot see it). Waits for the page to load. Set tab to navigate an existing tab instead.",
+		description: "Open a URL in the user's real, logged-in Chrome, in a new background tab in your own tab group (other agents cannot see it). Waits for the page to load. Set tab to navigate an existing tab instead. Normal MCP servers only open normal-window tabs; start a server with env AMTU_INCOGNITO=1 for a separate Incognito-context lane.",
 		inputSchema: { type: "object", properties: { url: { type: "string" }, ...tabArg }, required: ["url"] },
 		run: async ({ url, tab }) => {
 			let sid;
@@ -375,7 +380,7 @@ async function handle(msg) {
 				protocolVersion: params.protocolVersion || "2025-06-18",
 				capabilities: { tools: {} },
 				serverInfo: { name: "agent-multi-tab-use", version: VERSION },
-				instructions: "Browser tools for the user's real, logged-in Chrome. Flow: browser_open -> browser_read -> browser_click/browser_type -> browser_release when done. Ask the user before purchases, sending messages or posts, or account changes.",
+				instructions: "Browser tools for the user's real, logged-in Chrome. Flow: browser_open -> browser_read -> browser_click/browser_type -> browser_release when done. Tabs open in the user's main normal Chrome window; Incognito is off unless the user enabled it in the extension and you start with AMTU_INCOGNITO=1. Ask the user before purchases, sending messages or posts, or account changes.",
 			};
 		} else if (method === "tools/list") {
 			result = { tools: Object.entries(TOOLS).map(([name, t]) => ({ name, description: t.description, inputSchema: t.inputSchema })) };

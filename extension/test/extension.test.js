@@ -10,11 +10,13 @@ const assert = (cond, msg) => {
 	console.log(`ok  ${msg}`);
 };
 
-async function boot(local) {
-	const fake = makeFakeChrome({ local });
+async function boot(local, opts = {}) {
+	const fake = makeFakeChrome({ local, ...opts });
 	globalThis.chrome = fake.chrome;
 	globalThis.importScripts = () => {};
-	globalThis.WebSocket = class { constructor() { this.readyState = 3; } send() {} close() {} };
+	const opened = [];
+	globalThis.__amtuWsOpened = opened;
+	globalThis.WebSocket = class { constructor(url) { this.url = url; this.readyState = 3; opened.push(url); } send() {} close() {} };
 	globalThis.WebSocket.OPEN = 1;
 	globalThis.WebSocket.CONNECTING = 0;
 	// background.js then hub-client.js, the way Chrome's importScripts shares one global scope.
@@ -136,7 +138,7 @@ try {
 
 	// ---- normal vs Incognito/private window guard ----
 	const manifest = JSON.parse(await Bun.file(join(dir, "manifest.json")).text());
-	assert(manifest.incognito === "not_allowed", "manifest forbids running in Incognito/private windows (incognito: not_allowed)");
+	assert(manifest.incognito === "split" && manifest.version === "1.7.4", "manifest uses split incognito mode (separate worker per context) and version 1.7.4");
 
 	fake = await boot({});
 	fake.addWindow({ id: 2, incognito: true });
@@ -215,6 +217,95 @@ try {
 	await hubOps.cleanupGroups({ includeActiveAgents: true });
 	assert(fake.tabs.has(privateTab.id) && fake.tabs.get(privateTab.id).groupId === pg, "cleanup never closes or ungroups tabs in an Incognito window");
 	assert(fake.tabs.has(normalTab.id), "cleanup still handles normal-window tabs");
+
+	// ---- Incognito toggle: default OFF, Chrome permission gate, separate contexts ----
+	fake = await boot({});
+	let incStatus = await hubOps.status();
+	assert(incStatus.incognitoToggle === false && incStatus.incognitoAllowed === false && incStatus.incognitoEnabled === false, "incognito toggle defaults OFF and status exposes incognitoToggle/incognitoAllowed/incognitoEnabled = false");
+	let offClaimErr = "";
+	await hubOps.claim({ agent: "inc-off", group: "IncOff", incognito: true }).catch((e) => (offClaimErr = e.message));
+	assert(/Incognito use is off/.test(offClaimErr) && !Object.values(fake.store.local.leases ?? {}).some((l) => l?.context === "incognito"), "claim incognito with toggle OFF is refused with a clear error and saves no lease");
+
+	fake = await boot({ allowIncognito: true }, { incognitoAllowed: false });
+	incStatus = await hubOps.status();
+	assert(incStatus.incognitoToggle === true && incStatus.incognitoAllowed === false && incStatus.incognitoEnabled === false, "toggle ON without Chrome incognito permission keeps incognitoEnabled false");
+	let deniedErr = "";
+	await hubOps.claim({ agent: "inc-denied", group: "Inc", incognito: true }).catch((e) => (deniedErr = e.message));
+	assert(/Chrome has not allowed/.test(deniedErr) && deniedErr.includes("chrome://extensions/?id=test") && !Object.values(fake.store.local.leases ?? {}).some((l) => l?.context === "incognito"), "claim incognito with Chrome permission denied gives clear chrome://extensions guidance and saves no lease");
+	const normalStill = await hubOps.claim({ agent: "norm-ok", group: "Normal" });
+	assert(normalStill.context === "normal" && normalStill.port > 0, "normal-window claims still work when the toggle is ON but Chrome denied incognito access");
+	let openDeniedErr = "";
+	await hubOps.openIncognitoWindow().catch((e) => (openDeniedErr = e.message));
+	assert(/Chrome has not allowed/.test(openDeniedErr) && fake.windows.size === 1, "openIncognitoWindow is refused while Chrome has not allowed incognito access");
+
+	fake = await boot({ allowIncognito: true }, { incognitoAllowed: true });
+	incStatus = await hubOps.status();
+	assert(incStatus.incognitoToggle === true && incStatus.incognitoAllowed === true && incStatus.incognitoEnabled === true, "toggle ON + Chrome permission allowed reports incognitoEnabled true");
+	const normalClaim = await hubOps.claim({ agent: "dual", group: "Dual" });
+	const incClaim = await hubOps.claim({ agent: "dual", group: "Dual Inc", incognito: true });
+	assert(normalClaim.context === "normal" && incClaim.context === "incognito" && incClaim.incognito === true && normalClaim.port !== incClaim.port, "normal and incognito claims from one agent get separate ports/contexts, never mixed");
+	assert(fake.store.local.leases[normalClaim.port].context === "normal" && fake.store.local.leases[incClaim.port].context === "incognito", "leases record their context separately");
+	const dualStatus = await hubOps.status();
+	assert(dualStatus.ports.find((p) => p.port === normalClaim.port).context === "normal" && dualStatus.ports.find((p) => p.port === incClaim.port).context === "incognito", "status lists each port's context");
+	const opened = await hubOps.openIncognitoWindow();
+	const openedWin = fake.windows.get(opened.windowId);
+	assert(openedWin && openedWin.incognito === true && opened.context === "incognito" && fake.store.local.amtuIncognitoWindowId === openedWin.id, "openIncognitoWindow opens a background Incognito window only when toggle ON + Chrome allows it");
+	const incLaneClaim = await hubOps.claim({ agent: "dual", group: "Dual Inc", port: normalClaim.port, incognito: true }).catch((e) => e.message);
+	assert(/held by dual as a normal lane/.test(String(incLaneClaim)), "reusing a normal-lane port for an incognito claim is refused (contexts never mix)");
+
+	// Incognito worker: only runs when toggle ON + Chrome allows; sees only its own tabs.
+	fake = await boot(
+		{ allowIncognito: true, ports: [9240], leases: { 9240: { agent: "inc", group: "Inc", since: 1, context: "incognito" } } },
+		{ inIncognitoContext: true, incognitoAllowed: true, initialWindows: [{ id: 2, incognito: true, focused: true }] },
+	);
+	const incLane = { port: 9240, open: true };
+	lanes.set(9240, incLane);
+	const privateUserTab = await chrome.tabs.create({ url: "https://private-user.example", active: false, windowId: 2 });
+	const helloInc = await buildHello(incLane);
+	assert(helloInc.tabs.length === 0, "incognito worker's hello hides Riley's own unclaimed private tabs even with shareTabs on");
+	const createdInc = await runRpc(incLane, { op: "createTab", url: "https://incognito-work.example" });
+	assert(createdInc.tab.incognito === true && createdInc.tab.windowId === 2, "incognito lane creates tabs only in its Incognito window");
+	const helloIncAfter = await buildHello(incLane);
+	assert(helloIncAfter.tabs.some((t) => t.tabId === createdInc.tab.tabId) && !helloIncAfter.tabs.some((t) => t.tabId === privateUserTab.id), "incognito hello lists only the lane's own Incognito tab, never the user's private tab");
+	await runRpc(incLane, { op: "attach", tabId: createdInc.tab.tabId });
+	await runRpc(incLane, { op: "send", tabId: createdInc.tab.tabId, method: "Runtime.evaluate", params: { expression: "1" } });
+	assert(fake.debuggerLog.attach.includes(createdInc.tab.tabId), "incognito lane can attach and drive its own Incognito tab when enabled");
+	await runRpc(incLane, { op: "group", tabIds: [createdInc.tab.tabId], title: "Inc", color: "purple" });
+	assert(fake.tabs.get(createdInc.tab.tabId).groupId >= 0, "incognito lane groups its own tab inside the Incognito window");
+	fake.addWindow({ id: 1, incognito: false });
+	const normalWindowTab = await chrome.tabs.create({ url: "https://normal-window.example", windowId: 1 });
+	let crossCtxErr = "";
+	await runRpc(incLane, { op: "attach", tabId: normalWindowTab.id }).catch((e) => (crossCtxErr = e.message));
+	assert(/Refused:.*not in an Incognito window/.test(crossCtxErr) && !fake.debuggerLog.attach.includes(normalWindowTab.id), "incognito worker refuses normal-window tabs (contexts never mix)");
+
+	// Incognito worker refuses when the toggle is OFF even if Chrome allows access.
+	fake = await boot(
+		{ allowIncognito: false, ports: [9241], leases: { 9241: { agent: "inc", group: "Inc", since: 1, context: "incognito" } } },
+		{ inIncognitoContext: true, incognitoAllowed: true, initialWindows: [{ id: 2, incognito: true, focused: true }] },
+	);
+	let incOffErr = "";
+	await runRpc({ port: 9241, open: true }, { op: "createTab", url: "https://blocked-inc.example" }).catch((e) => (incOffErr = e.message));
+	assert(/Refused: Incognito use is turned off/.test(incOffErr) && fake.tabs.size === 0, "incognito worker refuses createTab when the toggle is OFF (nothing created)");
+	await Bun.sleep(15);
+	assert(globalThis.__amtuWsOpened.length === 0, "incognito worker does not connect to the hub while the toggle is OFF");
+
+	fake = await boot(
+		{ allowIncognito: true },
+		{ inIncognitoContext: true, incognitoAllowed: true, initialWindows: [{ id: 2, incognito: true, focused: true }] },
+	);
+	await Bun.sleep(15);
+	assert(globalThis.__amtuWsOpened.length === 1 && globalThis.__amtuWsOpened[0].includes("context=incognito"), "incognito worker connects with context=incognito only when toggle ON + Chrome allows it");
+	const openedFromIncognito = await hubOps.openIncognitoWindow().catch((e) => e.message);
+	assert(/must be called from the normal extension context/.test(String(openedFromIncognito)), "openIncognitoWindow is only accepted from the normal extension worker");
+
+	// Incognito lane reuses the blank tab of the window the hub opened for it (no stray tab/window).
+	fake = await boot(
+		{ allowIncognito: true, ports: [9242], leases: { 9242: { agent: "inc", group: "Inc", since: 1, context: "incognito" } }, amtuIncognitoWindowId: 5 },
+		{ inIncognitoContext: true, incognitoAllowed: true, initialWindows: [{ id: 5, incognito: true, focused: true }] },
+	);
+	const blankTab = await chrome.tabs.create({ url: "about:blank", active: false, windowId: 5 });
+	const reused = await runRpc({ port: 9242, open: true }, { op: "createTab", url: "https://reused.example" });
+	assert(reused.tab.tabId === blankTab.id && reused.tab.url === "https://reused.example" && fake.store.local.amtuIncognitoWindowId === undefined, "incognito lane reuses the hub-opened blank tab instead of leaving a stray blank tab/window");
 	console.log("\nall extension checks passed");
 } catch (err) {
 	console.error(err.stack ?? err.message);

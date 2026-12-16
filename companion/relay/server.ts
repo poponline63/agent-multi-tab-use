@@ -22,6 +22,8 @@ export interface RelayServerOptions {
 	port: number;
 	/** Group tabs the agent actively drives under one per-window Chrome tab group (default on); `false` disables. */
 	group?: boolean | { title: string; color: string };
+	/** Browser context this lane serves: "normal" (default) or "incognito". Contexts never mix. */
+	context?: "normal" | "incognito";
 	log?: (message: string, data?: Record<string, unknown>) => void;
 	/** Called whenever an agent connects, sends a command, or disconnects. */
 	onActivity?: () => void;
@@ -31,6 +33,7 @@ export interface RelayServerOptions {
 export interface RelayServer {
 	bridge: RelayBridge;
 	port: number;
+	context: "normal" | "incognito";
 	stop(): void;
 }
 
@@ -86,7 +89,8 @@ export function startRelayServer(opts: RelayServerOptions): RelayServer {
 	const activity = opts.onActivity ?? (() => {});
 	const group =
 		opts.group === false ? null : opts.group === true || opts.group === undefined ? DEFAULT_GROUP : opts.group;
-	const bridge = new RelayBridge({ log, group });
+	const context = opts.context === "incognito" ? "incognito" : "normal";
+	const bridge = new RelayBridge({ log, group, context });
 	const sockets = new Set<RelayWebSocket>();
 
 	const server = Bun.serve({
@@ -195,6 +199,7 @@ export function startRelayServer(opts: RelayServerOptions): RelayServer {
 	return {
 		bridge,
 		port: opts.port,
+		context,
 		stop() {
 			clearInterval(keepalive);
 			server.stop(true);

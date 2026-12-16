@@ -17,33 +17,60 @@ var POOL_SPARE = 3;
 var SUB_SEPARATOR = " › ";
 var OP_TIMEOUT_MS = 9000;
 
-// AMTU drives only the user's normal (non-incognito) Chrome windows. Chrome's
-// default spanning mode lets an extension that has "Allow in Incognito" turned
-// on see and create tabs in private windows too; these helpers keep every tab
-// list, event and RPC out of them.
-async function normalWindowIdSet() {
+// Chrome's "split" incognito mode runs this script in two separate service
+// workers: the normal context (IS_INCOGNITO false) and, only when Chrome allows
+// incognito access, the Incognito context (IS_INCOGNITO true). Each context only
+// sees its own windows/tabs. AMTU keeps them apart: a lane/port is either normal
+// or Incognito, never both, and the incognito context only runs when the user
+// turned the extension toggle ON and Chrome allowed incognito access.
+var IS_INCOGNITO = (() => {
+  try { return chrome.extension?.inIncognitoContext === true; } catch { return false; }
+})();
+var CONTEXT = IS_INCOGNITO ? "incognito" : "normal";
+function leaseContext(lease) {
+  return lease?.context === "incognito" ? "incognito" : "normal";
+}
+async function incognitoStatus(toggleOverride) {
+  const manifest = chrome.runtime?.getManifest?.() ?? {};
+  // split mode is required: the incognito process must be separate so tabs/groups can never mix.
+  const modeOk = manifest.incognito === "split" || (IS_INCOGNITO && manifest.incognito === undefined);
+  let allowed = false;
+  try {
+    if (typeof chrome.extension?.isAllowedIncognitoAccess === "function")
+      allowed = !!(await chrome.extension.isAllowedIncognitoAccess());
+  } catch {}
+  const toggle = typeof toggleOverride === "boolean" ? toggleOverride : settings?.allowIncognito === true;
+  return { incognitoToggle: toggle, incognitoAllowed: allowed, incognitoEnabled: toggle && allowed && modeOk };
+}
+function incognitoExtensionsUrl() {
+  return `chrome://extensions/?id=${chrome.runtime?.id ?? "<extension id>"}`;
+}
+
+// Tabs in this worker's own context only: normal windows for the normal worker,
+// Incognito windows for the Incognito worker.
+async function ownContextWindowIdSet() {
   try {
     if (!chrome.windows?.getAll)
       return null;
     const wins = await chrome.windows.getAll({ windowTypes: ["normal"] });
     if (!Array.isArray(wins))
       return null;
-    return new Set(wins.filter((w) => w && w.type === "normal" && w.incognito !== true).map((w) => w.id));
+    return new Set(wins.filter((w) => w && w.type === "normal" && (w.incognito === true) === IS_INCOGNITO).map((w) => w.id));
   } catch {
     return null;
   }
 }
-function isNormalTab(tab, normalIds) {
+function isContextTab(tab, windowIds) {
   if (!tab || tab.id === undefined)
     return false;
-  if (tab.incognito === true)
+  if ((tab.incognito === true) !== IS_INCOGNITO)
     return false;
-  if (normalIds && !normalIds.has(tab.windowId))
+  if (windowIds && !windowIds.has(tab.windowId))
     return false;
   return true;
 }
-function isNormalWindowId(windowId, normalIds) {
-  return !normalIds || normalIds.has(windowId);
+function isContextWindowId(windowId, windowIds) {
+  return !windowIds || windowIds.has(windowId);
 }
 
 // Chrome APIs that can wait on the user (a "Leave site?" prompt holds tabs.remove) must
@@ -60,7 +87,10 @@ function hubSend(msg) {
     hub.ws.send(JSON.stringify(msg));
 }
 function pushPortsToHub() {
-  hubSend({ t: "ports", ports: settings.ports, extVersion: chrome.runtime?.getManifest?.().version });
+  if (IS_INCOGNITO)
+    return; // the normal worker owns ports/leases; the Incognito worker only serves Incognito lanes
+  const contexts = Object.fromEntries(settings.ports.map((p) => [p, leaseContext(settings.leases[p])]));
+  hubSend({ t: "ports", ports: settings.ports, contexts, extVersion: chrome.runtime?.getManifest?.().version });
 }
 function readAll() {
   return loadSettings();
@@ -144,6 +174,7 @@ var hubOps = {
       group: s.leases[port]?.group ?? null,
       agent: s.leases[port]?.agent ?? null,
       since: s.leases[port]?.since ?? null,
+      context: leaseContext(s.leases[port]),
       live: !!live.get(port)?.open,
       tabs: typeof claims === "undefined" ? live.get(port)?.tabs ?? 0 : [...claims.values()].filter((p) => p === port).length
     }));
@@ -152,18 +183,35 @@ var hubOps = {
       color: s.groupColors[name] ?? null,
       ports: ports.filter((p) => p.group === name).map((p) => p.port)
     }));
-    return { ports, groups, shareTabs: s.shareTabs === true };
+    const inc = await incognitoStatus(s.allowIncognito === true);
+    return { ports, groups, shareTabs: s.shareTabs === true, ...inc };
   },
   // Picks, in order: ports this agent already holds (so an agent that comes back
   // gets the same ports), the lowest free port, then a new port. count > 1 claims several.
   // "busy" (from the app) lists ports with an agent connected right now.
-  async claim({ agent = "agent", group, parent, color, port, count = 1, avoid = [], busy = [] } = {}) {
+  // "incognito": true asks for a lane in the separate Incognito context; only allowed
+  // when the user's extension toggle is ON and Chrome granted incognito access.
+  async claim({ agent = "agent", group, parent, color, port, count = 1, avoid = [], busy = [], incognito = false } = {}) {
+    const wantIncognito = incognito === true;
+    const wantCtx = wantIncognito ? "incognito" : "normal";
     const s = await readAll();
-    trimPool(s);
+    if (wantIncognito) {
+      const st = await incognitoStatus(s.allowIncognito === true);
+      if (!st.incognitoToggle)
+        throw new Error("Incognito use is off. The user must turn on \"Allow agents to use Incognito windows\" in the Agent Multi Tab Use extension options first.");
+      if (!st.incognitoAllowed)
+        throw new Error(`Chrome has not allowed Agent Multi Tab Use in Incognito yet. Ask the user to open ${incognitoExtensionsUrl()} and turn on "Allow in Incognito" for Agent Multi Tab Use, then try again. Incognito stays blocked until Chrome allows it.`);
+      if (!st.incognitoEnabled)
+        throw new Error("This extension build does not support separate Incognito windows (manifest incognito mode is not split). Incognito stays blocked.");
+    }
+    if (!IS_INCOGNITO)
+      trimPool(s);
     agent = String(agent).slice(0, 60);
-    // The same agent claiming again (a new session, a retry) without a group keeps its own group.
+    const sameCtxLease = (l) => leaseContext(l) === wantCtx;
+    // The same agent claiming again (a new session, a retry) without a group keeps its own group
+    // from the same context (normal and Incognito lanes never share leases).
     if (!group && !parent) {
-      const mine = Object.values(s.leases).find((l) => l?.agent === agent && l.group);
+      const mine = Object.values(s.leases).find((l) => l?.agent === agent && l.group && sameCtxLease(l));
       if (mine)
         group = mine.group;
     }
@@ -177,9 +225,12 @@ var hubOps = {
       const want = Number(port);
       if (!validPort(want) || want === 9223 || avoid.includes(want))
         throw new Error(`port ${port} can't be used (invalid, reserved for Chrome's own debugging, the hub's own port, or used by another app); claim without "port" to get a free one`);
-      if (s.leases[want] && s.leases[want].agent !== agent)
-        throw new Error(`port ${want} is held by ${s.leases[want].agent}`);
-      if (!s.leases[want] && inUse(want) && lastHolder.get(want) !== agent)
+      if (s.leases[want] && (s.leases[want].agent !== agent || !sameCtxLease(s.leases[want])))
+        throw new Error(s.leases[want].agent === agent
+          ? `port ${want} is held by ${agent} as a ${leaseContext(s.leases[want])} lane; use another port or claim without "port" for an ${wantCtx} lane`
+          : `port ${want} is held by ${s.leases[want].agent}`);
+      const last = lastHolder.get(want);
+      if (!s.leases[want] && inUse(want) && !(last?.agent === agent && last?.context === wantCtx))
         throw new Error(`port ${want} still has another agent's tabs or connection on it; claim without "port" to get a free one`);
       if (!s.ports.includes(want))
         s.ports.push(want);
@@ -187,30 +238,40 @@ var hubOps = {
     } else {
       const pool = [...s.ports].sort((a, b) => a - b);
       while (picks.length < n) {
-        const held = pool.find((p) => (s.leases[p]?.agent ?? lastHolder.get(p)) === agent && !picks.includes(p) && !avoid.includes(p));
+        const held = pool.find((p) => {
+          const lease = s.leases[p];
+          const last = lastHolder.get(p);
+          const sameAgent = lease ? lease.agent === agent && sameCtxLease(lease) : last?.agent === agent && last?.context === wantCtx;
+          return sameAgent && !picks.includes(p) && !avoid.includes(p);
+        });
         picks.push(held ?? pool.find((p) => free(p) && !picks.includes(p)) ?? nextPort(s, avoid));
       }
     }
     for (const p of picks) {
-      const group2 = title ?? s.leases[p]?.group ?? groupTitle(s, DEFAULT_GROUP);
-      s.leases[p] = { agent, group: group2, since: s.leases[p]?.agent === agent ? s.leases[p].since : Date.now() };
+      const group2 = title ?? (sameCtxLease(s.leases[p]) ? s.leases[p]?.group : null) ?? groupTitle(s, DEFAULT_GROUP);
+      const keepSince = s.leases[p]?.agent === agent && sameCtxLease(s.leases[p]);
+      s.leases[p] = { agent, group: group2, since: keepSince ? s.leases[p].since : Date.now(), context: wantCtx };
     }
     await save(s);
-    const claimed = picks.map((p) => ({ port: p, cdpUrl: `http://127.0.0.1:${p}` }));
+    const claimed = picks.map((p) => ({ port: p, cdpUrl: `http://127.0.0.1:${p}`, context: wantCtx, incognito: wantIncognito }));
     if (n === 1 || port !== undefined)
-      return { ...claimed[0], group: s.leases[picks[0]].group, agent };
-    return { agent, group: s.leases[picks[0]].group, claimed };
+      return { ...claimed[0], group: s.leases[picks[0]].group, agent, context: wantCtx, incognito: wantIncognito };
+    return { agent, group: s.leases[picks[0]].group, claimed, context: wantCtx, incognito: wantIncognito };
   },
   // Release tidies up: tabs the agent opened close, except ones the user has
   // looked at (those, and tabs it adopted, are handed back open). "keepTabs":true
   // keeps them all; "closeTabs":true closes them even if the user looked.
-  async release({ port, ports, agent, all, keepTabs, closeTabs } = {}) {
+  // Optional "incognito": true/false limits release to that context.
+  async release({ port, ports, agent, all, keepTabs, closeTabs, incognito } = {}) {
     const s = await readAll();
     if (all && !agent)
       throw new Error('"all" needs "agent" (whose ports to release)');
-    const list = all
-      ? Object.keys(s.leases).map(Number).filter((p) => s.leases[p].agent === agent)
+    const matchesCtx = (p) => incognito === undefined || (leaseContext(s.leases[p]) === "incognito") === (incognito === true);
+    let list = all
+      ? Object.keys(s.leases).map(Number).filter((p) => s.leases[p].agent === agent && matchesCtx(p))
       : (Array.isArray(ports) ? ports : [port]).map(Number);
+    if (incognito !== undefined)
+      list = list.filter(matchesCtx);
     for (const p of list) {
       const holder = s.leases[p]?.agent;
       if (holder && holder !== agent)
@@ -218,12 +279,13 @@ var hubOps = {
     }
     for (const p of list) {
       if (s.leases[p])
-        lastHolder.set(p, s.leases[p].agent);
+        lastHolder.set(p, { agent: s.leases[p].agent, context: leaseContext(s.leases[p]) });
       else
         lastHolder.delete(p);
       delete s.leases[p];
     }
-    trimPool(s);
+    if (!IS_INCOGNITO)
+      trimPool(s);
     await save(s);
     const closing = keepTabs === true || typeof claims === "undefined"
       ? []
@@ -233,7 +295,29 @@ var hubOps = {
     // Tabs left open go back to the user; still claimed, they'd show up for the port's next agent.
     for (const p of list)
       await releasePortTabs(p);
+    if (typeof closeMarkedIncognitoWindowIfIdle === "function")
+      await closeMarkedIncognitoWindowIfIdle().catch(() => {});
     return { released: list, closedTabs };
+  },
+  // Opens one background Incognito window from the normal worker when an agent
+  // deliberately claims an Incognito lane. Chrome only permits this when the
+  // extension is allowed in Incognito; the Incognito worker then connects itself.
+  async openIncognitoWindow() {
+    if (IS_INCOGNITO)
+      throw new Error("openIncognitoWindow must be called from the normal extension context");
+    const s = await readAll();
+    const st = await incognitoStatus(s.allowIncognito === true);
+    if (!st.incognitoEnabled)
+      throw new Error(st.incognitoToggle
+        ? `Chrome has not allowed Agent Multi Tab Use in Incognito yet. Open ${incognitoExtensionsUrl()} and turn on "Allow in Incognito" for Agent Multi Tab Use, then try again.`
+        : "Incognito use is off. Turn on \"Allow agents to use Incognito windows\" in the Agent Multi Tab Use extension options first.");
+    if (typeof chrome.windows?.create !== "function")
+      throw new Error("Chrome windows API is not available to open an Incognito window.");
+    const win = await chrome.windows.create({ incognito: true, focused: false, url: "about:blank" });
+    if (!win || win.incognito !== true)
+      throw new Error("Chrome did not open an Incognito window. Make sure Chrome's own \"Allow in Incognito\" is on for Agent Multi Tab Use.");
+    await chrome.storage.local.set({ amtuIncognitoWindowId: win.id });
+    return { opened: true, windowId: win.id, context: "incognito" };
   },
   // Turning sharing off is always allowed at once; turning it on exposes the
   // user's own tabs, so it needs their confirmation.
@@ -259,13 +343,13 @@ var hubOps = {
     await chrome.storage.local.set({ shareTabs: true });
     return { shareTabs: true, message: "Done: agents can now see your own tabs. Turn it off anytime with shareTabs:false or in the extension." };
   },
-  // Every normal-window Chrome tab group, with which tabs agents opened (and whether the user has looked at them).
-  // Incognito/private windows are ignored completely.
+  // Chrome tab groups visible to this worker's own context (normal or Incognito),
+  // with which tabs agents opened. Tabs/groups from the other context are ignored.
   async groups() {
-    const normalIds = await normalWindowIdSet();
+    const windowIds = await ownContextWindowIdSet();
     const [allGroups, allTabs] = await Promise.all([chrome.tabGroups.query({}), chrome.tabs.query({})]);
-    const groups = allGroups.filter((g) => isNormalWindowId(g.windowId, normalIds));
-    const tabs = allTabs.filter((t) => isNormalTab(t, normalIds));
+    const groups = allGroups.filter((g) => isContextWindowId(g.windowId, windowIds));
+    const tabs = allTabs.filter((t) => isContextTab(t, windowIds));
     return {
       groups: groups.map((g) => {
         const mine = tabs.filter((t) => t.groupId === g.id);
@@ -406,23 +490,52 @@ function getProfileId() {
   }).catch(() => "");
 }
 var hubConnecting = null;
+async function incognitoWorkerAllowed() {
+  if (!IS_INCOGNITO)
+    return true;
+  const stored = await chrome.storage.local.get({ allowIncognito: false }).catch(() => ({ allowIncognito: false }));
+  if (settings)
+    settings.allowIncognito = stored?.allowIncognito === true;
+  return (await incognitoStatus()).incognitoEnabled;
+}
+// Drop the hub socket for this context without reconnecting (used when the user
+// turns the Incognito toggle OFF; the Incognito worker then stays disconnected).
+function disconnectHub() {
+  const socket = hub.ws;
+  hub.ws = null;
+  clearInterval(hub.ping ?? undefined);
+  if (socket) {
+    try { socket.close(); } catch {}
+  }
+  try { lanesClosed(); } catch {}
+}
 function connectHub() {
   if (hub.ws && (hub.ws.readyState === WebSocket.OPEN || hub.ws.readyState === WebSocket.CONNECTING))
     return;
   if (hubConnecting)
     return;
-  hubConnecting = getProfileId().then((profileId) => {
+  hubConnecting = incognitoWorkerAllowed().then(async (allowed) => {
+    if (!allowed) {
+      hubConnecting = null;
+      return;
+    }
+    const profileId = await getProfileId();
     hubConnecting = null;
     if (hub.ws && (hub.ws.readyState === WebSocket.OPEN || hub.ws.readyState === WebSocket.CONNECTING))
       return;
-    const socket = new WebSocket(HUB_URL + (profileId ? `?profile=${encodeURIComponent(profileId)}` : ""));
+    const query = [];
+    if (profileId)
+      query.push(`profile=${encodeURIComponent(profileId)}`);
+    query.push(`context=${CONTEXT}`);
+    const socket = new WebSocket(HUB_URL + "?" + query.join("&"));
     hub.ws = socket;
     socket.onopen = () => {
       hub.delay = 1000;
       clearInterval(hub.ping ?? undefined);
       hub.ping = setInterval(() => hubSend({ t: "ping" }), 20000);
       pushPortsToHub();
-      chrome.storage.session.set({ hubOnline: true }).catch(() => {});
+      if (!IS_INCOGNITO)
+        chrome.storage.session.set({ hubOnline: true }).catch(() => {});
     };
     socket.onmessage = (event) => {
       let msg;
@@ -468,16 +581,21 @@ function connectHub() {
       hub.ws = null;
       clearInterval(hub.ping ?? undefined);
       lanesClosed();
-      chrome.storage.session.set({ hubOnline: false }).catch(() => {});
+      if (!IS_INCOGNITO)
+        chrome.storage.session.set({ hubOnline: false }).catch(() => {});
       // ponytail: while the app is down this is the only connection retrying; a 5s cap
       // means Chrome links up within seconds of the app starting (one log line per retry).
       const delay = hub.delay;
       hub.delay = Math.min(hub.delay * 2, 5000);
-      setTimeout(connectHub, delay);
+      if (IS_INCOGNITO)
+        incognitoWorkerAllowed().then((ok) => { if (ok) setTimeout(connectHub, delay); }).catch(() => {});
+      else
+        setTimeout(connectHub, delay);
     };
     socket.onerror = () => socket.close();
   }).catch(() => {
     hubConnecting = null;
-    setTimeout(connectHub, hub.delay);
+    if (!IS_INCOGNITO)
+      setTimeout(connectHub, hub.delay);
   });
 }

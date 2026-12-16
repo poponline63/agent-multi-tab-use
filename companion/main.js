@@ -16,7 +16,7 @@ import { basename, join } from "node:path";
 import { isLocalHost, isLocalOrigin, startRelayServer } from "./relay/server.ts";
 import trayExe from "./tray/tray.exe" with { type: "file" };
 
-const VERSION = "1.7.3";
+const VERSION = "1.7.4";
 const HUB_PORT = Number(process.env.AMTU_HUB_PORT || 9223);
 const SCAN_FROM = Number(process.env.AMTU_SCAN_FROM || 9224);
 const SCAN_COUNT = 300;
@@ -62,7 +62,8 @@ function log(message, data) {
 process.on("uncaughtException", (err) => log("uncaught exception", { error: String(err?.stack ?? err) }));
 process.on("unhandledRejection", (err) => log("unhandled rejection", { error: String(err?.stack ?? err) }));
 
-let ext = null;
+let ext = null; // normal Chrome extension worker
+let extIncognito = null; // Incognito Chrome extension worker (split mode), only when toggle ON + Chrome allows it
 let nextId = 1;
 let extVersion = null;
 let scannedAt = 0;
@@ -71,8 +72,15 @@ let reloadAsked = false;
 const pending = new Map();
 const relays = new Map();
 const laneSockets = new Map();
+const portContexts = new Map(); // port -> "normal" | "incognito" (tracks the lease/relay's browser context)
 const lastActive = new Map();
 const foreign = new Set();
+function contextOfPort(port) {
+	return portContexts.get(Number(port)) === "incognito" ? "incognito" : "normal";
+}
+function contextExt(context) {
+	return context === "incognito" ? extIncognito : ext;
+}
 
 class NotConnected extends Error {}
 
@@ -87,32 +95,58 @@ async function waitForExt(ms = Number(process.env.AMTU_EXT_WAIT_MS || 15000)) {
 	return !!ext;
 }
 
-async function askExt(op, args = {}) {
-	if (!ext && !(await waitForExt())) throw new NotConnected(NOT_CONNECTED);
+async function waitForExtIncognito(ms = Number(process.env.AMTU_INCOGNITO_WAIT_MS || 15000)) {
+	const until = Date.now() + ms;
+	while (!extIncognito && Date.now() < until) await Bun.sleep(150);
+	return !!extIncognito;
+}
+
+async function askOn(ws, op, args = {}) {
+	if (!ws) throw new NotConnected(NOT_CONNECTED);
 	const id = nextId++;
-	ext.send(JSON.stringify({ id, op, args }));
+	ws.send(JSON.stringify({ id, op, args }));
 	return new Promise((resolve, reject) => {
 		const timer = setTimeout(() => {
 			pending.delete(id);
 			reject(new Error("extension did not answer"));
 		}, RPC_TIMEOUT_MS);
-		pending.set(id, { resolve, reject, timer });
+		pending.set(id, { resolve, reject, timer, ws });
 	});
 }
 
-// The bridge's view of the extension for one port: writes go out over the one
-// extension socket, tagged with the port. `text` is already JSON.
+async function askExt(op, args = {}) {
+	if (!ext && !(await waitForExt())) throw new NotConnected(NOT_CONNECTED);
+	return askOn(ext, op, args);
+}
+
+async function askExtIncognito(op, args = {}) {
+	if (!extIncognito) throw new NotConnected("Incognito extension context is not connected");
+	return askOn(extIncognito, op, args);
+}
+
+// The bridge's view of the extension for one port: writes go out over that lane's
+// context socket (normal or Incognito), tagged with the port. `text` is already JSON.
 function laneSocket(port) {
-	return { send: (text) => ext?.send(`{"t":"lane","port":${port},"msg":${text}}`), close() {} };
+	return { send: (text) => contextExt(contextOfPort(port))?.send(`{"t":"lane","port":${port},"msg":${text}}`), close() {} };
 }
 
 function openLane(port) {
+	const context = contextOfPort(port);
 	const relay = relays.get(port);
-	if (!ext || !relay) return;
+	const target = contextExt(context);
+	if (!target || !relay) return;
 	const socket = laneSocket(port);
 	laneSockets.set(port, socket);
 	relay.bridge.extConnected(socket);
-	ext.send(JSON.stringify({ t: "laneOpen", port }));
+	target.send(JSON.stringify({ t: "laneOpen", port }));
+}
+
+function closeLanesFor(context) {
+	for (const [port, socket] of [...laneSockets]) {
+		if (contextOfPort(port) !== context) continue;
+		relays.get(port)?.bridge.extClosed(socket);
+		laneSockets.delete(port);
+	}
 }
 
 function closeLanes() {
@@ -180,7 +214,18 @@ async function scanForeign() {
 }
 
 async function ensureRelay(port) {
-	if (!RUN_RELAYS || port === HUB_PORT || relays.has(port) || RESERVED_PORTS.includes(port)) return;
+	if (!RUN_RELAYS || port === HUB_PORT || RESERVED_PORTS.includes(port)) return;
+	const desired = contextOfPort(port);
+	const existing = relays.get(port);
+	if (existing) {
+		if ((existing.context ?? "normal") === desired) return;
+		// A port reused in the other browser context gets a clean relay/bridge so no tab
+		// or lane state can leak between normal and Incognito. Never swap under a live agent.
+		if (existing.bridge.connections > 0) return;
+		existing.stop();
+		relays.delete(port);
+		laneSockets.delete(port);
+	}
 	const kind = await portKind(port);
 	if (kind === "foreign") {
 		if (!foreign.has(port)) foreign.add(port), pushForeign();
@@ -193,6 +238,7 @@ async function ensureRelay(port) {
 			startRelayServer({
 				port,
 				group: true,
+				context: desired,
 				log: (message, data) => log(`[${port}] ${message}`, data),
 				onActivity: () => lastActive.set(port, Date.now()),
 			}),
@@ -208,9 +254,20 @@ async function ensureRelay(port) {
 
 // Serialized: a stale port list arriving mid-claim must never stop a relay the
 // claim just started. Relays with agents still connected are never stopped.
-function syncRelays(ports) {
+function syncRelays(ports, contexts) {
+	if (contexts && typeof contexts === "object") {
+		for (const [port, ctx] of Object.entries(contexts))
+			portContexts.set(Number(port), ctx === "incognito" ? "incognito" : "normal");
+	}
 	relaySync = relaySync.then(async () => {
 		for (const [port, server] of relays) {
+			const desired = contextOfPort(port);
+			if ((server.context ?? "normal") !== desired && server.bridge.connections === 0) {
+				server.stop();
+				relays.delete(port);
+				laneSockets.delete(port);
+				continue;
+			}
 			if (ports.includes(port) || server.bridge.connections > 0) continue;
 			server.stop();
 			relays.delete(port);
@@ -260,14 +317,48 @@ async function sweepIdle() {
 	for (const [agent, list] of byAgent) {
 		// An agent can claim one of these ports between the status read and this release; skip it, keep going.
 		try {
-			await askExt("release", agent ? { agent, ports: list } : { ports: list });
+			await releaseViaContexts(agent ? { agent, ports: list } : { ports: list });
 		} catch (err) {
 			log("lease expiry skipped", { agent, ports: list, error: String(err) });
 			continue;
 		}
-		for (const port of list) relays.get(port)?.bridge.releaseLaneClaims();
 		log(agent ? "expired idle leases" : "tidied idle tabs on unleased ports", { agent, ports: list });
 	}
+}
+
+// Releases ports through whichever worker owns each port's context: normal ports
+// go to the normal extension, Incognito ports to the Incognito extension worker.
+// Keeps leases, tab closing and lane claims in the right context (never mixed).
+async function releaseViaContexts(body) {
+	const st = await askExt("status");
+	const ctxByPort = new Map((st.ports ?? []).map((p) => [p.port, p.context === "incognito" ? "incognito" : "normal"]));
+	let targets;
+	if (body.all) {
+		if (!body.agent) throw new Error('"all" needs "agent" (whose ports to release)');
+		targets = (st.ports ?? []).filter((p) => p.agent === body.agent).map((p) => p.port);
+	} else {
+		targets = (Array.isArray(body.ports) ? body.ports : [body.port]).map(Number);
+	}
+	if (typeof body.incognito === "boolean")
+		targets = targets.filter((p) => (ctxByPort.get(p) === "incognito") === body.incognito);
+	const normalPorts = targets.filter((p) => ctxByPort.get(p) !== "incognito");
+	const incogPorts = targets.filter((p) => ctxByPort.get(p) === "incognito");
+	const released = [];
+	let closedTabs = 0;
+	const run = async (ports, context) => {
+		if (!ports.length) return;
+		const args = { ...body, all: undefined, port: undefined, ports, incognito: undefined };
+		const res = context === "incognito" && extIncognito ? await askExtIncognito("release", args) : await askExt("release", args);
+		for (const p of res?.released ?? []) released.push(p);
+		closedTabs += res?.closedTabs ?? 0;
+	};
+	await run(normalPorts, "normal");
+	await run(incogPorts, "incognito");
+	for (const port of released) {
+		relays.get(port)?.bridge.releaseLaneClaims();
+		portContexts.delete(port);
+	}
+	return { released, closedTabs };
 }
 
 // An unpacked extension keeps running its old code after its files are updated.
@@ -315,9 +406,9 @@ const HELP = {
 	name: "Agent Multi Tab Use",
 	version: VERSION,
 	endpoints: {
-		"GET /status": "all ports, their tab group, which agent holds them, whether they are live, and ports other apps use",
-		"POST /claim": '{"agent":"hermes","group":"Hermes"} -> your own port + CDP URL. "group" is the Chrome tab group your tabs go in (default "Agents"); agents claiming the same group share it. Claiming again with the same agent name returns the same port. Optional: "count" for several ports, "color", "parent":"Hermes" for a sub group titled "Hermes › <group>". Ports idle for 15 minutes are released automatically (their tabs close, except ones the user looked at).',
-		"POST /release": '{"agent":"hermes","all":true} -> give your ports back when done ("port" or "ports":[...] for specific ones; "agent" must match). Tabs you opened close, except ones the user has looked at, which are handed back open. "keepTabs":true keeps them all, "closeTabs":true closes them all.',
+		"GET /status": "all ports, their tab group, context (normal/incognito), which agent holds them, whether they are live, incognitoToggle/incognitoAllowed/incognitoEnabled/incognitoConnected, and ports other apps use",
+		"POST /claim": '{"agent":"hermes","group":"Hermes"} -> your own port + CDP URL. "group" is the Chrome tab group your tabs go in (default "Agents"); agents claiming the same group share it. Claiming again with the same agent name returns the same port. Optional: "count" for several ports, "color", "parent":"Hermes" for a sub group titled "Hermes › <group>", "incognito":true for a separate Incognito-context lane (only when the user enabled the extension toggle AND Chrome allows incognito access; refused with a clear error otherwise). Ports idle for 15 minutes are released automatically (their tabs close, except ones the user looked at).',
+		"POST /release": '{"agent":"hermes","all":true} -> give your ports back when done ("port" or "ports":[...] for specific ones; "agent" must match; optional "incognito":true/false filters by context). Tabs you opened close, except ones the user has looked at, which are handed back open. "keepTabs":true keeps them all, "closeTabs":true closes them all.',
 		"POST /group": '{"name":"Hermes","color":"yellow"} -> set a tab group\'s color',
 		"POST /group/delete": '{"name":"Hermes"} -> forget a group\'s color (and its sub groups\')',
 		"POST /adopt": '{"agent":"hermes","port":9236,"targetId":"4CD57B02A6B1B8D201AB0080C552A9F1"} -> take over a tab the user opened (needs shareTabs on); it moves into your tab group and other agents can no longer see it. Ids come from GET http://127.0.0.1:<port>/json/list. Release gives it back.',
@@ -335,7 +426,11 @@ const HELP = {
 // Short guide served at /agent-guide and written next to the log, so any agent on the PC can find it.
 const AGENT_GUIDE = `Agent Multi Tab Use: drive the user's real, logged-in Chrome without fighting other agents.
 Always use this for browser work on this PC. Never launch your own Chrome and never use port 9222 or 9226.
-Tabs always open in the user's main normal Chrome window; Incognito/private windows and other profiles are refused.
+Tabs open in the user's main normal Chrome window by default. Incognito use is OFF unless the user turned on
+"Allow agents to use Incognito windows" in the extension options AND Chrome allowed the extension in Incognito
+(check GET ${HUB}/status: incognitoEnabled). To deliberately use a separate Incognito context when
+incognitoEnabled is true, claim with {"incognito":true}; normal and Incognito lanes never mix. When the toggle
+is off or Chrome has not allowed Incognito, claiming incognito returns a clear refusal.
 
 1. Claim your own port (same "agent" name = same port and the same tab group back, so retries are safe):
    POST ${HUB}/claim  {"agent":"<your-fixed-name>","group":"<Your Name>"}
@@ -391,7 +486,9 @@ const ROUTES = {
 	"GET /.well-known/agent-multi-tab-use": async () => HELP,
 	"GET /status": async () => {
 		const connected = !!ext || (await waitForExt(3000));
-		const base = connected ? await askExt("status") : { ports: [], groups: [] };
+		const base = connected ? await askExt("status") : { ports: [], groups: [], incognitoToggle: false, incognitoAllowed: false, incognitoEnabled: false };
+		for (const p of base.ports ?? [])
+			portContexts.set(p.port, p.context === "incognito" ? "incognito" : "normal");
 		// Agents can't see the extension page, so say it here when the two halves are out of step.
 		const mismatch = connected && extVersion && extVersion !== VERSION;
 		return {
@@ -401,7 +498,14 @@ const ROUTES = {
 			...(connected ? {} : { problem: NOT_CONNECTED }),
 			chromeConnected: connected,
 			...base,
-			ports: (base.ports ?? []).map((p) => (p.agent ? { ...p, idleMinutes: Math.floor(idleMs(p.port) / 60000) } : p)),
+			incognitoToggle: base.incognitoToggle === true,
+			incognitoAllowed: base.incognitoAllowed === true,
+			incognitoEnabled: base.incognitoEnabled === true,
+			incognitoConnected: !!extIncognito,
+			ports: (base.ports ?? []).map((p) => ({
+				...(p.agent ? { ...p, idleMinutes: Math.floor(idleMs(p.port) / 60000) } : p),
+				live: !!relays.get(p.port)?.bridge.ready || p.live === true,
+			})),
 			usedByOtherApps: [...foreign],
 			log: LOG_FILE || null,
 		};
@@ -412,16 +516,38 @@ const ROUTES = {
 		const busy = [...relays].filter(([, relay]) => relay.bridge.connections > 0).map(([port]) => port);
 		const result = await askExt("claim", { ...body, avoid: await scanForeign(), busy });
 		const list = result.claimed ?? [result];
-		for (const c of list) lastActive.set(c.port, Date.now());
+		for (const c of list) {
+			lastActive.set(c.port, Date.now());
+			portContexts.set(c.port, c.context === "incognito" || c.incognito === true ? "incognito" : "normal");
+		}
+		const needsIncognito = list.some((c) => contextOfPort(c.port) === "incognito");
+		let incognitoProblem = null;
+		if (needsIncognito) {
+			if (!extIncognito) {
+				// A just-enabled Incognito worker may be connecting; if no Incognito window exists,
+				// ask the normal worker to open one (starts Chrome's Incognito extension process).
+				await waitForExtIncognito(Number(process.env.AMTU_INCOGNITO_GRACE_MS || 1200));
+				if (!extIncognito) {
+					await askExt("openIncognitoWindow", {}).catch((err) => {
+						incognitoProblem = err instanceof Error ? err.message : String(err);
+						log("openIncognitoWindow failed", { error: incognitoProblem });
+					});
+					if (!incognitoProblem)
+						await waitForExtIncognito(Number(process.env.AMTU_INCOGNITO_WAIT_MS || 15000));
+				}
+			}
+			if (!extIncognito) {
+				const portList = list.map((c) => c.port);
+				for (const p of portList) portContexts.delete(p);
+				await releaseViaContexts({ ...(result.agent ? { agent: result.agent } : {}), ports: portList, closeTabs: true }).catch(() => {});
+				throw new Error(incognitoProblem || "Incognito extension context did not connect. Make sure Chrome's \"Allow in Incognito\" is on for Agent Multi Tab Use, then try again.");
+			}
+		}
 		const ready = await startPorts(list.map((c) => c.port));
 		if (!result.claimed) return { ...result, ready: ready[result.port] };
 		return { ...result, claimed: list.map((c) => ({ ...c, ready: ready[c.port] })) };
 	},
-	"POST /release": async (body) => {
-		const result = await askExt("release", body);
-		for (const port of result.released) relays.get(port)?.bridge.releaseLaneClaims();
-		return result;
-	},
+	"POST /release": async (body) => releaseViaContexts(body),
 	"POST /settings": (body) => askExt("settings", body),
 	"POST /adopt": async ({ agent, port, targetId } = {}) => {
 		const status = await askExt("status");
@@ -434,11 +560,32 @@ const ROUTES = {
 		return { adopted: String(targetId), port: lane.port, group: lane.group ?? `Port ${lane.port}` };
 	},
 	"POST /group": (body) => askExt("group", body),
-	"GET /groups": () => askExt("groups"),
+	"GET /groups": async () => {
+		const normal = await askExt("groups");
+		if (!extIncognito) return normal;
+		const incog = await askExtIncognito("groups").catch(() => ({ groups: [] }));
+		return {
+			groups: [
+				...(normal.groups ?? []).map((g) => ({ ...g, context: "normal" })),
+				...(incog.groups ?? []).map((g) => ({ ...g, context: "incognito" })),
+			],
+		};
+	},
 	"POST /groups/cleanup": async (body) => {
-		const result = await askExt("cleanupGroups", body);
-		for (const port of result.releasedPorts ?? []) relays.get(port)?.bridge.releaseLaneClaims();
-		return result;
+		const normal = await askExt("cleanupGroups", body);
+		let incog = null;
+		if (extIncognito) incog = await askExtIncognito("cleanupGroups", body).catch((err) => (log("incognito cleanup failed", { error: String(err) }), null));
+		const merged = incog ? {
+			dryRun: body?.dryRun === true,
+			groupsBefore: (normal.groupsBefore ?? 0) + (incog.groupsBefore ?? 0),
+			groupsAfter: (normal.groupsAfter ?? 0) + (incog.groupsAfter ?? 0),
+			removed: [...(normal.removed ?? []), ...(incog.removed ?? []).map((r) => ({ ...r, context: "incognito" }))],
+			closedTabs: (normal.closedTabs ?? 0) + (incog.closedTabs ?? 0),
+			ungroupedTabs: (normal.ungroupedTabs ?? 0) + (incog.ungroupedTabs ?? 0),
+			releasedPorts: [...new Set([...(normal.releasedPorts ?? []), ...(incog.releasedPorts ?? [])])],
+		} : normal;
+		for (const port of merged.releasedPorts ?? []) relays.get(port)?.bridge.releaseLaneClaims();
+		return merged;
 	},
 	"POST /group/delete": (body) => askExt("deleteGroup", body),
 	"POST /ports": async (body) => {
@@ -469,7 +616,8 @@ try {
 				// The extension adds one random id per Chrome profile (chrome.storage.local), so a
 				// second Chrome profile running AMTU can't replace the connected one.
 				const profile = url.searchParams.get("profile") || "";
-				return srv.upgrade(req, { data: { origin, profile } }) ? undefined : new Response("websocket upgrade required", { status: 426 });
+				const context = url.searchParams.get("context") === "incognito" ? "incognito" : "normal";
+				return srv.upgrade(req, { data: { origin, profile, context } }) ? undefined : new Response("websocket upgrade required", { status: 426 });
 			}
 			// Web pages send their own Origin; local agents send none or this app's own address.
 			// The connected extension's own pages (its dashboard) may call the API too.
@@ -491,12 +639,47 @@ try {
 			// Screenshots travel base64-encoded through this socket.
 			maxPayloadLength: 256 * 1024 * 1024,
 			open(ws) {
-				// One browser profile at a time: a second Chrome profile (or another extension)
-				// can't take over while the first is connected. The same extension reconnecting
-				// (worker restart) replaces its old socket. A connection without a profile id is
-				// accepted only when no identified profile is connected (an older extension version
-				// reconnecting right as the hub updates).
+				const wsContext = ws.data.context === "incognito" ? "incognito" : "normal";
 				const incomingProfile = typeof ws.data.profile === "string" ? ws.data.profile : "";
+				if (wsContext === "incognito") {
+					// The Incognito worker (Chrome "split" incognito process) may only connect for the
+					// same extension/profile as the connected normal worker, and only while the normal
+					// extension reports incognito use is enabled (user toggle ON + Chrome permission ON).
+					const normalProfile = typeof ext?.data.profile === "string" ? ext.data.profile : "";
+					if (!ext) {
+						log("refused an Incognito context connection: normal browser is not connected", { origin: ws.data.origin });
+						ws.close(4009, "normal browser is not connected");
+						return;
+					}
+					if (ext.data.origin !== ws.data.origin || (normalProfile && incomingProfile !== normalProfile)) {
+						log("refused an Incognito context connection from a different browser profile/extension", { origin: ws.data.origin });
+						ws.close(4009, "another browser profile is connected");
+						return;
+					}
+					askExt("status").then((st) => {
+						if (!st?.incognitoEnabled) {
+							log("refused an Incognito context connection: incognito is not enabled/allowed", { origin: ws.data.origin });
+							try { ws.close(4009, "incognito is not enabled"); } catch {}
+							return;
+						}
+						if (extIncognito && extIncognito !== ws) {
+							closeLanesFor("incognito");
+							try { extIncognito.close(); } catch {}
+						}
+						extIncognito = ws;
+						log("incognito extension connected", { origin: ws.data.origin, ...(incomingProfile ? { profile: incomingProfile.slice(0, 8) } : {}) });
+						ws.send(JSON.stringify({ t: "hello", app: "Agent Multi Tab Use", version: VERSION }));
+						for (const port of relays.keys())
+							if (contextOfPort(port) === "incognito") openLane(port);
+					}).catch(() => {
+						try { ws.close(4009, "normal browser is not connected"); } catch {}
+					});
+					return;
+				}
+				// Normal context. One browser profile at a time: a second Chrome profile (or another
+				// extension) can't take over while the first is connected. The same extension
+				// reconnecting (worker restart) replaces its old socket. A connection without a
+				// profile id is accepted only when no identified profile is connected.
 				const connectedProfile = typeof ext?.data.profile === "string" ? ext.data.profile : "";
 				if (ext && incomingProfile && connectedProfile && incomingProfile !== connectedProfile) {
 					log("refused a connection from a different Chrome profile", { origin: ws.data.origin, connected: connectedProfile.slice(0, 8), incoming: incomingProfile.slice(0, 8) });
@@ -514,7 +697,7 @@ try {
 					return;
 				}
 				if (ext) {
-					closeLanes();
+					closeLanesFor("normal");
 					ext.close();
 				}
 				ext = ws;
@@ -522,10 +705,13 @@ try {
 				ws.send(JSON.stringify({ t: "hello", app: "Agent Multi Tab Use", version: VERSION }));
 				scannedAt = 0;
 				scanForeign();
-				for (const port of relays.keys()) openLane(port);
+				for (const port of relays.keys())
+					if (contextOfPort(port) !== "incognito") openLane(port);
 			},
 			message(ws, raw) {
-				if (ws !== ext) return;
+				const isNormal = ws === ext;
+				const isIncognito = ws === extIncognito;
+				if (!isNormal && !isIncognito) return;
 				let msg;
 				try {
 					msg = JSON.parse(String(raw));
@@ -533,18 +719,25 @@ try {
 					return;
 				}
 				if (msg.t === "lane") {
+					const expected = contextExt(contextOfPort(msg.port));
+					if (ws !== expected) return; // a worker can only answer its own context's lanes
 					const socket = laneSockets.get(msg.port);
 					if (socket) relays.get(msg.port)?.bridge.extMessage(socket, msg.msg);
 					return;
 				}
 				if (msg.t === "log") {
-					log(`extension: ${String(msg.message).slice(0, 200)}`, msg.data);
+					log(`extension${isIncognito ? " (incognito)" : ""}: ${String(msg.message).slice(0, 200)}`, msg.data);
 					return;
 				}
 				if (msg.t === "ports") {
+					if (!isNormal) return; // only the normal worker owns port/lease settings
+					if (msg.contexts && typeof msg.contexts === "object") {
+						for (const [port, ctx] of Object.entries(msg.contexts))
+							portContexts.set(Number(port), ctx === "incognito" ? "incognito" : "normal");
+					}
 					if (typeof msg.extVersion === "string") extVersion = msg.extVersion;
 					maybeReloadExtension();
-					syncRelays(msg.ports);
+					syncRelays(msg.ports, msg.contexts);
 					return;
 				}
 				if (msg.t) return;
@@ -555,9 +748,27 @@ try {
 				msg.ok ? call.resolve(msg.result) : call.reject(new Error(msg.error));
 			},
 			close(ws) {
-				if (ext !== ws) return;
+				if (ws === extIncognito) {
+					extIncognito = null;
+					closeLanesFor("incognito");
+					for (const [id, call] of pending) {
+						if (call.ws !== ws) continue;
+						pending.delete(id);
+						clearTimeout(call.timer);
+						call.reject(new NotConnected("Incognito extension context disconnected"));
+					}
+					log("incognito extension disconnected");
+					return;
+				}
+				if (ws !== ext) return;
 				ext = null;
-				closeLanes();
+				closeLanesFor("normal");
+				if (extIncognito) {
+					const inc = extIncognito;
+					extIncognito = null;
+					closeLanesFor("incognito");
+					try { inc.close(); } catch {}
+				}
 				for (const call of pending.values()) {
 					clearTimeout(call.timer);
 					call.reject(new NotConnected(NOT_CONNECTED));

@@ -2,6 +2,7 @@ const HUB_API = "http://127.0.0.1:9223";
 const $ = (id) => document.getElementById(id);
 
 let shareTabs = true;
+let allowIncognito = false;
 
 function el(tag, props = {}, ...children) {
 	const node = Object.assign(document.createElement(tag), props);
@@ -66,7 +67,23 @@ function renderAgents(status) {
 
 function renderPrompt() {
 	const group = $("promptGroup").value.trim() || "Agents";
-	$("prompt").textContent = buildAgentPrompt({ claimBody: { agent: "your-name", group }, groupName: group, shareTabs });
+	$("prompt").textContent = buildAgentPrompt({ claimBody: { agent: "your-name", group }, groupName: group, shareTabs, allowIncognito });
+}
+
+async function incognitoChromeAllowed() {
+	try {
+		return typeof chrome.extension?.isAllowedIncognitoAccess === "function" ? !!(await chrome.extension.isAllowedIncognitoAccess()) : false;
+	} catch {
+		return false;
+	}
+}
+async function renderIncognito() {
+	const allowed = await incognitoChromeAllowed();
+	const url = `chrome://extensions/?id=${chrome.runtime.id}`;
+	$("incognitoLink").textContent = url;
+	$("incognitoAccess").textContent = allowed ? "ON" : "OFF";
+	$("incognitoAccess").className = allowed ? "on" : "off";
+	$("incognitoGuide").hidden = !(allowIncognito && !allowed);
 }
 
 async function refresh() {
@@ -79,12 +96,31 @@ async function refresh() {
 	else if (mismatch) setStatus("warn", `Update needed: app ${appVersion}, extension ${extVersion}`);
 	else setStatus("on", `Running · v${extVersion}`);
 	renderAgents(hubOnline ? await api("/status").catch(() => null) : null);
+	renderIncognito();
 }
 
 $("download").href = DOWNLOAD_URL;
 $("shareTabs").addEventListener("change", (e) => {
 	chrome.storage.local.set({ shareTabs: e.target.checked });
 	toast(e.target.checked ? "Agents can see your tabs" : "Agents only see tabs they opened");
+});
+$("allowIncognito").addEventListener("change", async (e) => {
+	allowIncognito = e.target.checked;
+	await chrome.storage.local.set({ allowIncognito });
+	renderPrompt();
+	await renderIncognito();
+	if (!allowIncognito) toast("Incognito use is off");
+	else if (await incognitoChromeAllowed()) toast("Agents can now use Incognito windows when they ask for an Incognito lane");
+	else toast('Chrome still needs "Allow in Incognito" — follow the steps below');
+});
+$("copyIncognitoLink").addEventListener("click", async () => {
+	const url = `chrome://extensions/?id=${chrome.runtime.id}`;
+	try {
+		await navigator.clipboard.writeText(url);
+		toast("Copied Chrome extensions link");
+	} catch {
+		toast(url);
+	}
 });
 $("promptGroup").addEventListener("input", renderPrompt);
 $("copyPrompt").addEventListener("click", async () => {
@@ -99,9 +135,11 @@ $("cleanup").addEventListener("click", async () => {
 });
 
 async function loadSettings() {
-	({ shareTabs = true } = await chrome.storage.local.get({ shareTabs: true }));
+	({ shareTabs = true, allowIncognito = false } = await chrome.storage.local.get({ shareTabs: true, allowIncognito: false }));
 	$("shareTabs").checked = shareTabs;
+	$("allowIncognito").checked = allowIncognito === true;
 	renderPrompt();
+	renderIncognito();
 }
 chrome.storage.onChanged.addListener((_changes, area) => {
 	if (area === "local") loadSettings();

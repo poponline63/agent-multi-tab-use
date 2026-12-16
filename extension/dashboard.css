@@ -111,6 +111,29 @@ h2 {
 .banner[hidden] {
 	display: none;
 }
+.incognito-guide {
+	margin-top: 12px;
+	align-items: flex-start;
+}
+.incognito-guide ol {
+	margin: 8px 0 10px;
+	padding-left: 20px;
+	line-height: 1.6;
+}
+.incognito-guide code {
+	font-family: var(--mono);
+	font-size: 12px;
+	word-break: break-all;
+}
+#incognitoAccess {
+	color: var(--text);
+}
+#incognitoAccess.off {
+	color: var(--warn);
+}
+#incognitoAccess.on {
+	color: var(--live);
+}
 .stats {
 	display: grid;
 	grid-template-columns: repeat(3, 1fr);

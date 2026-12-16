@@ -10,11 +10,15 @@ const LOG_FILE = join(tmpdir(), `amtu-selftest-${process.pid}.log`);
 const TEST_HUB = LEASE ? 9298 : 9299;
 const SCAN_FROM = LEASE ? 9824 : 9724;
 const FOREIGN = 9729;
-const store = { ports: LEASE ? [9824] : [9724, 9725, 9726], leases: {}, groupColors: {} };
+const store = { ports: LEASE ? [9824] : [9724, 9725, 9726], leases: {}, groupColors: {}, allowIncognito: false };
 const removedTabs = [];
 const sentMethods = [];
 const createTabCalls = [];
 let createTabOverride = null;
+let incognitoAllowed = false;
+let incognitoWindowCreated = null;
+const incognitoCreateCalls = [];
+const incognitoReleaseCalls = [];
 // A stand-in for Chrome behind the extension: tabs per port, answers attach/send/createTab.
 const fakeTabs = new Map();
 let nextTab = 100;
@@ -62,10 +66,20 @@ Object.assign(globalThis, {
 			hubSend({ t: "lane", port, msg: { t: "tabRemoved", tabId } });
 		}
 	},
-	loadSettings: async () => ({ ports: [...store.ports], leases: structuredClone(store.leases), groupColors: structuredClone(store.groupColors), shareTabs: store.shareTabs === true }),
+	loadSettings: async () => ({ ports: [...store.ports], leases: structuredClone(store.leases), groupColors: structuredClone(store.groupColors), shareTabs: store.shareTabs === true, allowIncognito: store.allowIncognito === true }),
 	chrome: {
-		runtime: { getManifest: () => ({ version: "0.0.1-test" }), reload: () => {} },
-		tabs: { remove: async (id) => void removedTabs.push(id), ungroup: async () => {} },
+		runtime: { id: "test", getManifest: () => ({ version: "0.0.1-test", incognito: "split" }), reload: () => {} },
+		extension: { inIncognitoContext: false, isAllowedIncognitoAccess: async () => incognitoAllowed },
+		windows: {
+			create: async (opts) => {
+				incognitoWindowCreated = opts;
+				return { id: 999, type: "normal", incognito: opts?.incognito === true, focused: false };
+			},
+			getAll: async () => [{ id: 1, type: "normal", incognito: false, focused: true }],
+			getLastFocused: async () => ({ id: 1, type: "normal", incognito: false, focused: true }),
+		},
+		tabs: { remove: async (id) => void removedTabs.push(id), ungroup: async () => {}, query: async () => [] },
+		tabGroups: { query: async () => [] },
 		storage: {
 			local: { get: async (d) => ({ ...d, ...Object.fromEntries(Object.keys(d).filter((k) => k in store).map((k) => [k, structuredClone(store[k])])) }), set: async (p) => Object.assign(store, structuredClone(p)) },
 			session: { get: async () => ({ laneStatus: [] }), set: async () => {} },
@@ -93,6 +107,8 @@ const hub = Bun.spawn([process.execPath, join(import.meta.dir, "main.js")], {
 		AMTU_UNLEASED_IDLE_MS: LEASE ? "800" : "3600000",
 		AMTU_EXPIRY_CHECK_MS: LEASE ? "300" : "3600000",
 		AMTU_LOG_FILE: LOG_FILE,
+		AMTU_INCOGNITO_GRACE_MS: "50",
+		AMTU_INCOGNITO_WAIT_MS: "5000",
 		// Windows takes ~2s to refuse a closed localhost port, longer than the probe waits.
 		// A 1 ms probe reproduces that here: every probe of a free port times out.
 		AMTU_PROBE_MS: "1",
@@ -305,10 +321,10 @@ try {
 	assert(leaked.error && /Refused:.*Incognito\/private/.test(leaked.error.message) && removedTabs.includes(991), `if the extension reports a created tab as Incognito, the bridge closes it and refuses: ${leaked.error?.message}`);
 	const logText = existsSync(LOG_FILE) ? readFileSync(LOG_FILE, "utf8") : "";
 	assert(
-		/refused a request for an Incognito\/private or non-normal browser context/.test(logText) &&
+		/refused a request for another browser context/.test(logText) &&
 			/refused Target\.createBrowserContext/.test(logText) &&
-			/ignored an Incognito\/private tab/.test(logText) &&
-			/refused Target\.createTarget: created tab was not in the normal Chrome profile/.test(logText),
+			/ignored a tab from the other browser context/.test(logText) &&
+			/refused Target\.createTarget: created tab was outside this lane's browser context/.test(logText),
 		"the bridge logs every refused Incognito/private context or tab",
 	);
 	assert(!logText.includes("blocked.example") && !logText.includes("would-be-private.example"), "guard log lines never contain the refused URL");
@@ -318,6 +334,121 @@ try {
 	assert(connected.port !== cdpPort, `a port with an agent still connected is not handed out, even with no lease or tabs (got ${connected.port})`);
 	await api("/release", { agent: "after-cdp", all: true });
 	cdp.close();
+
+	// ---- Incognito toggle & separate Incognito context ----
+	const makeCdp = async (port) => {
+		const ws = new RealWS(`ws://127.0.0.1:${port}/cdp`);
+		await new Promise((resolve, reject) => { ws.onopen = resolve; ws.onerror = () => reject(new Error("cdp error")); });
+		let n = 0;
+		const waits = new Map();
+		ws.onmessage = (e) => {
+			const m = JSON.parse(e.data);
+			if (m.id) { waits.get(m.id)?.(m); waits.delete(m.id); }
+		};
+		return {
+			ws,
+			send: (method, params = {}, sessionId) => new Promise((resolve) => {
+				const id = ++n;
+				waits.set(id, resolve);
+				ws.send(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }));
+			}),
+			close: () => ws.close(),
+		};
+	};
+	const openFakeIncognito = () => new Promise((resolve, reject) => {
+		const ws = new RealWS(`ws://127.0.0.1:${TEST_HUB}/ext?profile=${encodeURIComponent(store.profileId || "")}&context=incognito`, { headers: { Origin: "chrome-extension://selftest" } });
+		ws.onopen = () => resolve(ws);
+		ws.onerror = () => reject(new Error("fake incognito ws error"));
+		ws.onmessage = (e) => {
+			const msg = JSON.parse(e.data);
+			if (msg.t === "laneOpen") {
+				const port = msg.port;
+				ws.send(JSON.stringify({ t: "lane", port, msg: { t: "hello", userAgent: "incognito-selftest", browserVersion: "Chrome/incognito-selftest", tabs: [], attachedTabIds: [] } }));
+				return;
+			}
+			if (msg.t === "lane" && msg.msg?.t === "rpc") {
+				const { port } = msg;
+				const rpc = msg.msg;
+				const reply = (result) => ws.send(JSON.stringify({ t: "lane", port, msg: { t: "rpcResult", id: rpc.id, ok: true, result } }));
+				if (rpc.op === "createTab") {
+					incognitoCreateCalls.push(rpc.url);
+					reply({ tab: { tabId: 800 + incognitoCreateCalls.length, url: rpc.url, title: "", active: false, windowId: 99, pinned: false, groupId: -1, incognito: true } });
+				} else if (rpc.op === "group") {
+					reply({ grouped: Object.fromEntries((rpc.tabIds ?? []).map((id) => [String(id), 55])) });
+				} else if (rpc.op === "send") {
+					reply({ result: { type: "string", value: "incognito says hi" } });
+				} else reply({});
+				return;
+			}
+			if (msg.t === undefined && msg.id && msg.op) {
+				if (msg.op === "release") {
+					incognitoReleaseCalls.push(msg.args);
+					const ports = msg.args?.ports ?? [];
+					for (const p of ports) delete store.leases[p];
+					ws.send(JSON.stringify({ id: msg.id, ok: true, result: { released: ports, closedTabs: ports.length } }));
+				} else if (msg.op === "groups") {
+					ws.send(JSON.stringify({ id: msg.id, ok: true, result: { groups: [{ id: 55, title: "Inc", color: "purple", windowId: 99, agentGroup: true, tabs: [] }] } }));
+				} else if (msg.op === "cleanupGroups") {
+					ws.send(JSON.stringify({ id: msg.id, ok: true, result: { dryRun: false, groupsBefore: 1, groupsAfter: 0, removed: [], closedTabs: 0, ungroupedTabs: 0, releasedPorts: [] } }));
+				} else ws.send(JSON.stringify({ id: msg.id, ok: true, result: {} }));
+			}
+		};
+	});
+	const stDefault = await api("/status");
+	assert(stDefault.incognitoToggle === false && stDefault.incognitoAllowed === false && stDefault.incognitoEnabled === false && stDefault.incognitoConnected === false, "status defaults incognito OFF (incognitoToggle/Allowed/Enabled/Connected all false)");
+	const offInc = await api("/claim", { agent: "inc-test", group: "Inc", incognito: true });
+	assert(offInc.status === 400 && /Incognito use is off/.test(offInc.error ?? ""), `claim incognito with toggle OFF is refused: ${offInc.error}`);
+	const refusedIncSocket = new RealWS(`ws://127.0.0.1:${TEST_HUB}/ext?profile=${encodeURIComponent(store.profileId || "")}&context=incognito`, { headers: { Origin: "chrome-extension://selftest" } });
+	const refusedIncCode = await new Promise((resolve) => (refusedIncSocket.onclose = (e) => resolve(e.code)));
+	assert(refusedIncCode === 4009 && (await api("/status")).incognitoConnected === false, "hub refuses an Incognito worker connection while incognito is disabled");
+	store.allowIncognito = true;
+	incognitoAllowed = false;
+	const deniedInc = await api("/claim", { agent: "inc-test", group: "Inc", incognito: true });
+	assert(deniedInc.status === 400 && /Chrome has not allowed/.test(deniedInc.error ?? "") && deniedInc.error.includes("chrome://extensions/?id=test") && !Object.values(store.leases).some((l) => l?.context === "incognito"), `toggle ON + Chrome permission OFF refuses incognito with chrome://extensions guidance and saves no lease: ${deniedInc.error}`);
+	const stAllowed = await api("/status");
+	assert(stAllowed.incognitoToggle === true && stAllowed.incognitoAllowed === false && stAllowed.incognitoEnabled === false, "status reports toggle ON but Chrome permission OFF keeps incognitoEnabled false");
+	incognitoAllowed = true;
+	const stReady = await api("/status");
+	assert(stReady.incognitoToggle === true && stReady.incognitoAllowed === true && stReady.incognitoEnabled === true && stReady.incognitoConnected === false, "status reports incognitoEnabled true once toggle ON + Chrome permission allowed");
+	const incClaimPromise = api("/claim", { agent: "inc-test", group: "Inc", incognito: true });
+	for (let i = 0; i < 60 && !incognitoWindowCreated; i++) await Bun.sleep(50);
+	assert(incognitoWindowCreated && incognitoWindowCreated.incognito === true && incognitoWindowCreated.focused === false, "when no Incognito worker is connected, hub asks the normal worker to open a background Incognito window");
+	const incWs = await openFakeIncognito();
+	await Bun.sleep(150);
+	const incClaim = await incClaimPromise;
+	assert(incClaim.port && incClaim.context === "incognito" && incClaim.incognito === true && incClaim.ready === true, `incognito claim succeeds once the Incognito worker connects: ${JSON.stringify(incClaim).slice(0, 220)}`);
+	const incPort = incClaim.port;
+	const stInc = await api("/status");
+	assert(stInc.incognitoConnected === true && stInc.ports.find((p) => p.port === incPort)?.context === "incognito", "status shows the Incognito worker connected and the incognito port's context");
+	const normClaim = await api("/claim", { agent: "norm-test", group: "Norm" });
+	assert(normClaim.context === "normal" && normClaim.incognito === false && normClaim.port !== incPort && normClaim.ready === true, "a normal claim still gets a separate normal-context lane while incognito is enabled");
+	const ig = await api("/groups");
+	assert(ig.groups.some((g) => g.context === "incognito" && g.windowId === 99), "GET /groups merges Incognito worker groups marked context incognito");
+	const incCdp = await makeCdp(incPort);
+	const incCreate = await incCdp.send("Target.createTarget", { url: "https://incognito.example" });
+	assert(!incCreate.error && incognitoCreateCalls.includes("https://incognito.example") && !createTabCalls.includes("https://incognito.example"), `incognito lane creates tabs only through the Incognito worker (not the normal worker): ${JSON.stringify(incCreate).slice(0, 180)}`);
+	const incAttach = await incCdp.send("Target.attachToTarget", { targetId: incCreate.result?.targetId, flatten: true });
+	const incSaid = await incCdp.send("Runtime.evaluate", { expression: "1" }, incAttach.result?.sessionId);
+	assert(/incognito says hi/.test(incSaid.result?.result?.value ?? ""), `incognito lane CDP attach/evaluate works in its own context: ${JSON.stringify(incSaid.result ?? incSaid.error)}`);
+	const incList = await fetch(`http://127.0.0.1:${incPort}/json/list`).then((r) => r.json());
+	assert(incList.some((t) => t.url === "https://incognito.example" && t.owned === true), "incognito lane /json/list lists its own Incognito tab");
+	const crossCtx = await incCdp.send("Target.createTarget", { url: "https://wrong-context.example", browserContextId: "agent-multi-tab-use-default" });
+	assert(crossCtx.error && /Refused:.*Incognito context/.test(crossCtx.error.message) && !incognitoCreateCalls.includes("https://wrong-context.example"), "incognito lane refuses the normal profile's browserContextId (contexts never mix)");
+	const ownCtx = await incCdp.send("Target.createTarget", { url: "https://own-context.example", browserContextId: "agent-multi-tab-use-incognito" });
+	assert(!ownCtx.error && incognitoCreateCalls.includes("https://own-context.example"), "incognito lane accepts its own Incognito context id");
+	const incNewCtx = await incCdp.send("Target.createBrowserContext", {});
+	assert(incNewCtx.error && /Refused:.*Incognito\/private/.test(incNewCtx.error.message), "incognito lane still refuses creating extra browser contexts");
+	incCdp.close();
+	const incRel = await api("/release", { agent: "inc-test", all: true });
+	assert(incRel.released?.includes(incPort) && incRel.closedTabs === 1 && incognitoReleaseCalls.length === 1 && incognitoReleaseCalls[0].ports?.includes(incPort), `release routes the Incognito port to the Incognito worker: ${JSON.stringify(incRel)}`);
+	assert(!store.leases[incPort], "released incognito lease is removed");
+	await api("/release", { agent: "norm-test", all: true });
+	incWs.close();
+	await Bun.sleep(100);
+	const stAfterInc = await api("/status");
+	assert(stAfterInc.incognitoConnected === false && stAfterInc.chromeConnected === true, "closing the Incognito worker clears incognitoConnected while normal Chrome stays connected");
+	store.allowIncognito = false;
+	incognitoAllowed = false;
 
 	// ---- safety ----
 	const rebound = await new Promise((resolve) => {

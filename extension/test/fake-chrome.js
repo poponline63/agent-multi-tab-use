@@ -1,18 +1,32 @@
-// A small in-memory Chrome (windows, tabs, tab groups, storage) for testing
-// background.js and hub-client.js without a browser. Only what the extension calls
-// is modelled. Windows can be normal or incognito (Chrome's "spanning" extension
-// mode), and tabs.create() without windowId goes to the last-focused window just
-// like Chrome does, so the incognito guard is tested against the real failure mode.
-export function makeFakeChrome({ local = {} } = {}) {
+// A small in-memory Chrome (windows, tabs, tab groups, storage, extension incognito
+// permission) for testing background.js and hub-client.js without a browser.
+// Windows can be normal or Incognito; tabs.create() without windowId goes to the
+// last-focused window just like Chrome does. The worker can be booted as the
+// normal context or as the separate Incognito context (Chrome's "split" mode).
+export function makeFakeChrome({
+	local = {},
+	inIncognitoContext = false,
+	incognitoAllowed = false,
+	initialWindows = null,
+	manifest = { version: "test", incognito: "split" },
+} = {}) {
 	const store = { local: structuredClone(local), session: {} };
 	const tabs = new Map();
 	const groups = new Map();
-	const windows = new Map([[1, { id: 1, type: "normal", incognito: false, focused: true, state: "normal" }]]);
-	let focusedWindowId = 1;
+	const windows = new Map();
+	const seed = initialWindows ?? [{ id: 1, type: "normal", incognito: false, focused: true, state: "normal" }];
+	for (const w of seed)
+		windows.set(w.id, { id: w.id, type: w.type ?? "normal", incognito: w.incognito === true, focused: false, state: "normal" });
+	let focusedWindowId = (seed.find((w) => w.focused) ?? seed[0])?.id ?? 1;
+	for (const w of windows.values()) w.focused = w.id === focusedWindowId;
+	let nextWindowId = Math.max(0, ...windows.keys()) + 1;
 	let nextTabId = 1;
 	let nextGroupId = 100;
+	let incognitoPermission = incognitoAllowed;
 	const listeners = () => ({ fns: [], addListener(fn) { this.fns.push(fn); } });
 	const windowFocus = listeners();
+	const windowCreated = listeners();
+	const windowRemoved = listeners();
 	const hang = new Set(); // tab ids whose close never finishes (a "Leave site?" prompt)
 	const saved = []; // Like Chrome 126+: a group whose last tab is closed is kept as a saved group (a chip
 	// the user must delete by hand); a group emptied by ungrouping just goes away.
@@ -33,8 +47,16 @@ export function makeFakeChrome({ local = {} } = {}) {
 		remove: async (keys) => [keys].flat().forEach((k) => delete store[area][k]),
 	});
 	const debuggerLog = { attach: [], detach: [], send: [] };
+	const makeTab = (url, active, windowId) => {
+		const win = windows.get(windowId);
+		if (!win) throw new Error(`No window with id: ${windowId}.`);
+		const tab = { id: nextTabId++, url, title: "", active, windowId, incognito: win.incognito === true, pinned: false, groupId: -1, discarded: false, status: "complete" };
+		tabs.set(tab.id, tab);
+		return tab;
+	};
 	const chrome = {
-		runtime: { id: "test", getManifest: () => ({ version: "test" }), reload() {}, openOptionsPage() {}, onStartup: listeners(), onInstalled: listeners() },
+		runtime: { id: "test", getManifest: () => ({ ...manifest }), reload() {}, openOptionsPage() {}, onStartup: listeners(), onInstalled: listeners() },
+		extension: { inIncognitoContext, isAllowedIncognitoAccess: async () => incognitoPermission },
 		storage: { local: storageArea("local"), session: storageArea("session"), onChanged: listeners() },
 		alarms: { create() {}, onAlarm: listeners() },
 		action: { setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {}, onClicked: listeners() },
@@ -60,28 +82,45 @@ export function makeFakeChrome({ local = {} } = {}) {
 				if (!win || (windowTypes && !windowTypes.includes(win.type))) throw new Error("No last focused window.");
 				return { ...win };
 			},
+			create: async ({ incognito = false, focused = true, url } = {}) => {
+				const id = nextWindowId++;
+				const win = { id, type: "normal", incognito: incognito === true, focused: false, state: "normal" };
+				windows.set(id, win);
+				const tab = makeTab(url ?? "about:blank", true, id);
+				for (const fn of windowCreated.fns) fn(win);
+				if (focused) setFocusedWindow(id);
+				return { ...win, tabs: [{ ...tab }] };
+			},
+			remove: async (id) => {
+				if (!windows.has(id)) throw new Error(`No window with id: ${id}.`);
+				for (const [tabId, tab] of [...tabs]) if (tab.windowId === id) tabs.delete(tabId);
+				windows.delete(id);
+				if (focusedWindowId === id) focusedWindowId = windows.keys().next().value ?? -1;
+				for (const fn of windowRemoved.fns) fn(id);
+				prune(true);
+			},
 			onFocusChanged: windowFocus,
-			onCreated: listeners(),
-			onRemoved: listeners(),
+			onCreated: windowCreated,
+			onRemoved: windowRemoved,
 		},
 		tabs: {
 			onCreated: listeners(), onUpdated: listeners(), onRemoved: listeners(), onActivated: listeners(),
 			create: async ({ url, active = false, windowId }) => {
-				// Like Chrome: an omitted windowId means "the current (last-focused) window",
-				// which can be Riley's incognito window when the extension is in spanning mode.
+				// Like Chrome: an omitted windowId means "the current (last-focused) window".
 				const targetWindowId = windowId ?? focusedWindowId;
-				const win = windows.get(targetWindowId);
-				if (!win) throw new Error(`No window with id: ${targetWindowId}.`);
-				const tab = { id: nextTabId++, url, title: "", active, windowId: targetWindowId, incognito: win.incognito === true, pinned: false, groupId: -1, discarded: false, status: "complete" };
-				tabs.set(tab.id, tab);
-				return { ...tab };
+				return { ...makeTab(url, active, targetWindowId) };
 			},
 			get: async (id) => {
 				if (!tabs.has(id)) throw new Error(`No tab with id: ${id}.`);
 				return { ...tabs.get(id) };
 			},
 			query: async (q = {}) => [...tabs.values()].filter((t) => (q.groupId === undefined || t.groupId === q.groupId) && (q.windowId === undefined || t.windowId === q.windowId)).map((t) => ({ ...t })),
-			update: async (id) => ({ ...tabs.get(id) }),
+			update: async (id, props = {}) => {
+				const tab = tabs.get(id);
+				if (!tab) throw new Error(`No tab with id: ${id}.`);
+				Object.assign(tab, props);
+				return { ...tab };
+			},
 			reload: async () => {},
 			remove: (id) => {
 				if (hang.has(id)) return new Promise(() => {});
@@ -131,8 +170,10 @@ export function makeFakeChrome({ local = {} } = {}) {
 		for (const fn of windowFocus.fns) fn(id);
 	};
 	const removeWindow = (id) => {
+		for (const [tabId, tab] of [...tabs]) if (tab.windowId === id) tabs.delete(tabId);
 		windows.delete(id);
 		if (focusedWindowId === id) focusedWindowId = windows.keys().next().value ?? -1;
 	};
-	return { chrome, store, tabs, groups, windows, hang, saved, debuggerLog, addWindow, setFocusedWindow, removeWindow };
+	const setIncognitoAllowed = (value) => { incognitoPermission = value === true; };
+	return { chrome, store, tabs, groups, windows, hang, saved, debuggerLog, addWindow, setFocusedWindow, removeWindow, setIncognitoAllowed };
 }

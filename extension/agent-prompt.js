@@ -2,17 +2,20 @@
 // exactly what to call, what comes back, and what to do when something fails.
 const HUB = "http://127.0.0.1:9223";
 
-function buildAgentPrompt({ claimBody, groupName, shareTabs }) {
+function buildAgentPrompt({ claimBody, groupName, shareTabs, allowIncognito = false }) {
 	const body = JSON.stringify(claimBody);
 	const pyBody = body.replace(/"/g, '\\"');
 	const groupLine = `Tabs you open (and popups your pages open) go in the "${groupName ?? "<group>"}" tab group automatically, so the user can see what you're doing.`;
 	const seeLine = shareTabs
-		? "You can see tabs you opened plus the user's own tabs. Only touch the user's tabs when they ask you to."
+		? "You can see tabs you opened plus the user's own normal-window tabs. Only touch the user's tabs when they ask you to."
 		: "You can only see tabs you opened. The user's own tabs are private and invisible to you. Always open a new tab for your work.";
+	const incognitoLine = allowIncognito
+		? `The user turned ON Incognito lanes. For a deliberately separate Incognito window (fresh session, no normal cookies), claim with "incognito": true (or start the MCP server with AMTU_INCOGNITO=1). Incognito and normal lanes never mix; Incognito agents never see the user's own private tabs.`
+		: `Incognito windows are OFF: agents only use the user's main normal Chrome window. Do not try to use Incognito.`;
 	return `You can control the user's real Chrome browser (their own profile, logged in) through Agent Multi Tab Use.
 Every agent gets its own port ("lane") and its own tab group. Everything runs locally on this PC.
-Tabs always open in the user's main normal Chrome window; Incognito/private windows and other browser
-profiles are never used. Requests aimed at them are refused with a clear error.
+${incognitoLine} Normal and Incognito contexts are kept strictly separate, and requests for the wrong
+context or for a browser context that is off are refused with a clear error.
 
 STEP 1: CLAIM YOUR PORT
   POST ${HUB}/claim   body: ${body}

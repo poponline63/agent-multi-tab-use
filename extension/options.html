@@ -46,6 +46,31 @@
 			</section>
 
 			<section class="card">
+				<label class="toggle">
+					<span>
+						<b>Allow agents to use Incognito windows</b>
+						<small>Off by default. When on and Chrome allows this extension in Incognito, agents can deliberately open and use Incognito tabs in a separate context. Your normal Chrome window and logins are never touched, and agents never see your own private tabs.</small>
+					</span>
+					<input type="checkbox" id="allowIncognito" />
+					<i aria-hidden="true"></i>
+				</label>
+				<div class="hint" id="incognitoStatus">
+					Chrome permission: <b id="incognitoAccess">checking…</b>
+				</div>
+				<div class="banner incognito-guide" id="incognitoGuide" hidden>
+					<div>
+						<b>Chrome has not allowed Incognito yet — Incognito stays blocked.</b>
+						<ol>
+							<li>Open <code id="incognitoLink"></code> (or copy the link below and paste it into a new tab).</li>
+							<li>Find <b>Agent Multi Tab Use</b> and turn on <b>Allow in Incognito</b>.</li>
+							<li>Come back here. This page updates when Chrome allows it.</li>
+						</ol>
+						<button class="btn" id="copyIncognitoLink" type="button">Copy Chrome extensions link</button>
+					</div>
+				</div>
+			</section>
+
+			<section class="card">
 				<div class="card-head">
 					<h2>Connect an agent</h2>
 				</div>
