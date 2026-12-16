@@ -5,7 +5,7 @@
 	"license": "MIT",
 	"scripts": {
 		"start": "bun main.js",
-		"test": "bun selftest.js && bun ../extension/test/extension.test.js",
+		"test": "bun selftest.js && bun ../extension/test/extension.test.js && bun ../extension/test/incognito-gaps.test.js",
 		"build": "bun build.js"
 	}
 }
