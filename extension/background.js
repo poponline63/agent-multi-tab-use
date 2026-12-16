@@ -768,6 +768,8 @@ chrome.tabs.onActivated.addListener(({ tabId }) => {
 chrome.tabs.onUpdated.addListener(async (_tabId, _changeInfo, tab) => {
   if ((tab.incognito === true) !== IS_INCOGNITO)
     return;
+  if (!isContextTab(tab, await ownContextWindowIdSet()))
+    return;
   const snap = await withTargetId(snapshot(tab));
   if (snap)
     postTab("tabUpdated", snap);
