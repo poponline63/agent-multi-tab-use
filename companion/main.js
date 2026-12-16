@@ -149,11 +149,6 @@ function closeLanesFor(context) {
 	}
 }
 
-function closeLanes() {
-	for (const [port, socket] of laneSockets) relays.get(port)?.bridge.extClosed(socket);
-	laneSockets.clear();
-}
-
 // "relay" = one of ours (answers 426/401 on /ext), "foreign" = another app, "free" = nothing listening.
 // Raw socket on purpose: Bun's fetch() to a real Chrome's debug port (e.g. an
 // agent's private Chrome) crashes the process a few seconds later (Bun 1.3.14).
