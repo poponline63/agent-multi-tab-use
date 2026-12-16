@@ -1,4 +1,4 @@
-// Tests the extension's tab-group and port logic against a fake Chrome: one group per
+﻿// Tests the extension's tab-group and port logic against a fake Chrome: one group per
 // agent (never duplicates), reserved ports, shareTabs default, and cleaning up leftover
 // agent groups. Run: bun extension/test/extension.test.js
 import { join } from "node:path";
@@ -56,9 +56,9 @@ try {
 	const g1 = await groupTabs([t1.id], "Claude", "blue");
 	const g2 = await groupTabs([t2.id], "Claude", "blue");
 	assert(g1.grouped[t1.id] === g2.grouped[t2.id] && fake.groups.size === 1, "a second batch of an agent's tabs joins its existing group");
-	// Chrome's title query is a pattern: "Claude" also matches "Claude › Research". It must not be reused.
+	// Chrome's title query is a pattern: "Claude" also matches "Claude â€º Research". It must not be reused.
 	const t3 = await chrome.tabs.create({ url: "https://c.example" });
-	await groupTabs([t3.id], "Claude › Research", "blue");
+	await groupTabs([t3.id], "Claude â€º Research", "blue");
 	const t4 = await chrome.tabs.create({ url: "https://d.example" });
 	await groupTabs([t4.id], "Claude", "blue");
 	assert((await chrome.tabs.get(t4.id)).groupId === g1.grouped[t1.id], "group lookup matches the exact title, not a pattern");
@@ -133,6 +133,88 @@ try {
 	await chrome.tabGroups.update(lg, { title: "Live" });
 	await hubOps.cleanupGroups({});
 	assert(fake.tabs.has(live.id) && fake.tabs.get(live.id).groupId === lg, "an agent's group in active use is kept");
+
+	// ---- normal vs Incognito/private window guard ----
+	const manifest = JSON.parse(await Bun.file(join(dir, "manifest.json")).text());
+	assert(manifest.incognito === "not_allowed", "manifest forbids running in Incognito/private windows (incognito: not_allowed)");
+
+	fake = await boot({});
+	fake.addWindow({ id: 2, incognito: true });
+	fake.setFocusedWindow(2);
+	await Bun.sleep(5);
+	// The fake Chrome mirrors the real bug: without an explicit windowId, tabs.create lands in the focused Incognito window.
+	const probe = await chrome.tabs.create({ url: "https://private-probe.example" });
+	assert(probe.windowId === 2 && probe.incognito === true, "fake Chrome models the bug: an unqualified tabs.create lands in the focused Incognito window");
+	const guardLogs = [];
+	const realHubSend = hubSend;
+	hubSend = (msg) => { if (msg?.t === "log") guardLogs.push(msg); else realHubSend(msg); };
+	const guardLane = { port: 9224, open: true };
+	lanes.set(9224, guardLane);
+	const normalCreated = await runRpc(guardLane, { op: "createTab", url: "https://normal.example" });
+	assert(normalCreated.tab.windowId === 1 && normalCreated.tab.incognito === false, "with an Incognito window focused, createTab still opens in Riley's normal Chrome window");
+
+	const helloOther = await buildHello({ port: 9225, open: true });
+	assert(!helloOther.tabs.some((t) => t.tabId === probe.id) && helloOther.tabs.every((t) => t.incognito !== true), "buildHello hides the user's Incognito tabs from agents even with shareTabs on");
+	const helloOwn = await buildHello(guardLane);
+	assert(helloOwn.tabs.some((t) => t.tabId === normalCreated.tab.tabId && t.incognito === false), "buildHello still lists the agent's own normal-window tab");
+
+	let attachErr = "";
+	await runRpc(guardLane, { op: "attach", tabId: probe.id }).catch((e) => (attachErr = e.message));
+	assert(/Refused:.*Incognito\/private/.test(attachErr), `attach on an Incognito tab is refused with a clear error (${attachErr})`);
+	assert(!fake.debuggerLog.attach.includes(probe.id), "the refused Incognito tab was never attached");
+	let sendErr = "";
+	await runRpc(guardLane, { op: "send", tabId: probe.id, method: "Runtime.evaluate", params: { expression: "1" } }).catch((e) => (sendErr = e.message));
+	assert(/Refused:/.test(sendErr) && !fake.debuggerLog.send.some((c) => c.target.tabId === probe.id), "CDP commands aimed at an Incognito tab are refused and never sent");
+	let groupErr = "";
+	await runRpc(guardLane, { op: "group", tabIds: [probe.id], title: "OpenCode", color: "blue" }).catch((e) => (groupErr = e.message));
+	assert(/Refused:/.test(groupErr) && fake.tabs.get(probe.id).groupId === -1, "grouping an Incognito tab is refused and leaves it untouched");
+	let removeErr = "";
+	await runRpc(guardLane, { op: "removeTab", tabId: probe.id }).catch((e) => (removeErr = e.message));
+	assert(/Refused:/.test(removeErr) && fake.tabs.has(probe.id), "closing a tab in an Incognito window is refused and the tab is left alone");
+	assert(guardLogs.some((l) => /guard: refused attach/.test(l.message)) && guardLogs.every((l) => !JSON.stringify(l).includes("private-probe")), "every refusal is logged, without any URL or page data");
+	let mixedErr = "";
+	await runRpc(guardLane, { op: "group", tabIds: [normalCreated.tab.tabId, probe.id], title: "OpenCode", color: "blue" }).catch((e) => (mixedErr = e.message));
+	assert(/Refused:/.test(mixedErr) && fake.tabs.get(normalCreated.tab.tabId).groupId === -1 && fake.groups.size === 0, "a group request mixing a normal tab with an Incognito tab is refused without grouping anything");
+
+	await runRpc(guardLane, { op: "attach", tabId: normalCreated.tab.tabId });
+	await runRpc(guardLane, { op: "send", tabId: normalCreated.tab.tabId, method: "Runtime.evaluate", params: { expression: "1" } });
+	await runRpc(guardLane, { op: "group", tabIds: [normalCreated.tab.tabId], title: "OpenCode", color: "blue" });
+	assert(fake.debuggerLog.attach.includes(normalCreated.tab.tabId) && fake.tabs.get(normalCreated.tab.tabId).groupId >= 0, "normal-window tabs can still be attached, driven and grouped");
+
+	// Only an Incognito window open: refuse instead of opening a private tab.
+	fake = await boot({});
+	fake.removeWindow(1);
+	fake.addWindow({ id: 2, incognito: true, focused: true });
+	await Bun.sleep(5);
+	let noNormalErr = "";
+	await runRpc({ port: 9224, open: true }, { op: "createTab", url: "https://x.example" }).catch((e) => (noNormalErr = e.message));
+	assert(/Refused: no normal Chrome window is open/.test(noNormalErr), "when only an Incognito window is open, createTab refuses with a clear error");
+	assert(fake.tabs.size === 0, "and nothing is created in the Incognito window");
+
+	// Defensive check: if Chrome ignores windowId and lands the tab in Incognito, close it and refuse.
+	fake = await boot({});
+	fake.addWindow({ id: 2, incognito: true, focused: true });
+	await Bun.sleep(5);
+	const realCreate = chrome.tabs.create;
+	chrome.tabs.create = async ({ url, active }) => realCreate({ url, active, windowId: 2 });
+	let leakErr = "";
+	await runRpc({ port: 9224, open: true }, { op: "createTab", url: "https://leak.example" }).catch((e) => (leakErr = e.message));
+	assert(/Refused: the new tab did not land/.test(leakErr) && fake.tabs.size === 0, "if a created tab ever lands in Incognito or another window, it is closed at once and createTab refuses");
+
+	// Groups and cleanup never touch an Incognito window.
+	fake = await boot({ groupColors: { Claude: "blue" } });
+	fake.addWindow({ id: 2, incognito: true });
+	const normalTab = await chrome.tabs.create({ url: "https://normal.example", windowId: 1 });
+	const privateTab = await chrome.tabs.create({ url: "https://private.example", windowId: 2 });
+	const pg = await chrome.tabs.group({ tabIds: [privateTab.id], createProperties: { windowId: 2 } });
+	await chrome.tabGroups.update(pg, { title: "Claude", color: "blue" });
+	const ng = await chrome.tabs.group({ tabIds: [normalTab.id], createProperties: { windowId: 1 } });
+	await chrome.tabGroups.update(ng, { title: "Claude", color: "blue" });
+	const listed = await hubOps.groups();
+	assert(listed.groups.length === 1 && listed.groups.every((g) => g.windowId === 1) && listed.groups[0].tabs.every((t) => t.tabId !== privateTab.id), "groups API ignores groups and tabs in Incognito windows");
+	await hubOps.cleanupGroups({ includeActiveAgents: true });
+	assert(fake.tabs.has(privateTab.id) && fake.tabs.get(privateTab.id).groupId === pg, "cleanup never closes or ungroups tabs in an Incognito window");
+	assert(fake.tabs.has(normalTab.id), "cleanup still handles normal-window tabs");
 	console.log("\nall extension checks passed");
 } catch (err) {
 	console.error(err.stack ?? err.message);

@@ -21,6 +21,8 @@ export interface TabSnapshot {
 	targetId?: string;
 	/** Discarded or frozen by Chrome's Memory Saver: hidden until the user wakes it. */
 	sleeping?: boolean;
+	/** True when Chrome put the tab in an Incognito/private window (AMTU never drives these). */
+	incognito?: boolean;
 	/** In a hello: this port owns the tab (restores ownership after an app restart). */
 	claimed?: boolean;
 }

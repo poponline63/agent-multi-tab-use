@@ -31,6 +31,104 @@ var createdTabs = new Map();
 var seenTabs = new Set();
 var settings = { ports: [], leases: {}, groupColors: {}, shareTabs: true };
 
+// ---- normal-window guard ---------------------------------------------------
+// AMTU drives only Chrome's normal (non-incognito) windows. Even if the
+// extension is allowed in incognito (Chrome default "spanning" mode), every tab
+// query, event and RPC filters private windows out, and tabs are always created
+// in an explicit normal window so Chrome never falls back to the last-focused
+// incognito window.
+var mainWindowId = null;
+var mainWindowLoaded = false;
+var verifiedNormalTabs = new Set();
+
+function logGuard(message, data) {
+  try { hubSend({ t: "log", message: `guard: ${message}`, data }); } catch {}
+}
+async function normalWindows() {
+  if (!chrome.windows?.getAll)
+    return [];
+  const wins = await chrome.windows.getAll({ windowTypes: ["normal"] }).catch(() => []);
+  return (Array.isArray(wins) ? wins : []).filter((w) => w && w.type === "normal" && w.incognito !== true);
+}
+function rememberMainWindow(win) {
+  if (!win || win.type !== "normal" || win.incognito === true || typeof win.id !== "number")
+    return;
+  mainWindowId = win.id;
+  chrome.storage.session.set({ mainWindowId }).catch(() => {});
+}
+async function mainNormalWindow() {
+  if (!mainWindowLoaded) {
+    mainWindowLoaded = true;
+    const stored = await chrome.storage.session.get("mainWindowId").catch(() => null);
+    if (stored && Number.isInteger(stored.mainWindowId))
+      mainWindowId = stored.mainWindowId;
+  }
+  const wins = await normalWindows();
+  const byId = new Map(wins.map((w) => [w.id, w]));
+  if (mainWindowId !== null && byId.has(mainWindowId))
+    return byId.get(mainWindowId);
+  const focused = await chrome.windows?.getLastFocused?.({ windowTypes: ["normal"] }).catch(() => null);
+  if (focused && focused.type === "normal" && focused.incognito !== true && byId.has(focused.id)) {
+    rememberMainWindow(focused);
+    return focused;
+  }
+  if (!wins.length)
+    return null;
+  // No remembered or focused normal window: prefer the normal window that already
+  // holds agent tabs (or a group), otherwise the oldest normal window.
+  let pick = null;
+  try {
+    const tabs = (await chrome.tabs.query({})).filter((t) => t.incognito !== true && byId.has(t.windowId));
+    const claimed = new Set([...(typeof claims !== "undefined" ? claims.keys() : []), ...(typeof createdTabs !== "undefined" ? createdTabs.keys() : [])]);
+    pick = wins.find((w) => tabs.some((t) => t.windowId === w.id && (claimed.has(t.id) || t.groupId >= 0))) ?? null;
+  } catch {}
+  pick ??= [...wins].sort((a, b) => a.id - b.id)[0];
+  rememberMainWindow(pick);
+  return pick;
+}
+async function normalTabOrRefuse(tabId, op) {
+  if (verifiedNormalTabs.has(tabId))
+    return null;
+  const tab = await chrome.tabs.get(tabId);
+  const normalIds = await normalWindowIdSet();
+  if (!isNormalTab(tab, normalIds)) {
+    logGuard(`refused ${op} on an Incognito/private or non-normal tab`, { op, tabId, windowId: tab.windowId });
+    throw new Error(`Refused: tab ${tabId} is in an Incognito/private window (or a non-normal Chrome window). Agent Multi Tab Use only works in your main normal Chrome window and never attaches to or controls private tabs.`);
+  }
+  verifiedNormalTabs.add(tabId);
+  return tab;
+}
+async function createNormalTab(url) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const win = await mainNormalWindow();
+    if (!win) {
+      logGuard("refused createTab: no normal Chrome window is open");
+      throw new Error("Refused: no normal Chrome window is open (only an Incognito/private window, or none). Agent Multi Tab Use only opens tabs in your main normal Chrome window.");
+    }
+    let tab;
+    try {
+      tab = await chrome.tabs.create({ url, active: false, windowId: win.id });
+    } catch (err) {
+      if (attempt === 0 && /no window|invalid window|window.*(closed|removed)/i.test(String(err?.message ?? err))) {
+        mainWindowId = null;
+        continue;
+      }
+      throw err;
+    }
+    if (tab.incognito === true || tab.windowId !== win.id) {
+      if (tab.id !== undefined)
+        await chrome.tabs.remove(tab.id).catch(() => {});
+      logGuard("refused createTab: new tab did not land in the main normal window", { op: "createTab", windowId: win.id, tabId: tab.id, tabWindowId: tab.windowId });
+      throw new Error("Refused: the new tab did not land in your main normal Chrome window (Incognito/private or another window). It was closed; nothing was opened.");
+    }
+    if (tab.id !== undefined)
+      verifiedNormalTabs.add(tab.id);
+    return tab;
+  }
+  logGuard("refused createTab: main normal window went away");
+  throw new Error("Refused: the main normal Chrome window closed before the tab could be opened. Nothing was opened in Incognito or any other window.");
+}
+
 function validPort(port) {
   return Number.isInteger(port) && port > 0 && port <= 65535 && !RESERVED_PORTS.includes(port);
 }
@@ -65,8 +163,8 @@ function saveTabState() {
   }).catch(() => {});
 }
 async function loadTabState() {
-  const [{ tabState } = {}, tabs] = await Promise.all([chrome.storage.session.get("tabState").catch(() => ({})), chrome.tabs.query({})]);
-  const alive = new Set(tabs.map((tab) => tab.id));
+  const [{ tabState } = {}, tabs, normalIds] = await Promise.all([chrome.storage.session.get("tabState").catch(() => ({})), chrome.tabs.query({}), normalWindowIdSet()]);
+  const alive = new Set(tabs.filter((tab) => isNormalTab(tab, normalIds)).map((tab) => tab.id));
   for (const [tabId, port] of tabState?.claims ?? []) {
     if (alive.has(tabId))
       claims.set(tabId, port);
@@ -102,6 +200,7 @@ function snapshot(tab) {
     windowId: tab.windowId,
     pinned: tab.pinned,
     groupId: tab.groupId,
+    incognito: tab.incognito === true,
     sleeping: tab.discarded === true || tab.frozen === true
   };
 }
@@ -202,12 +301,17 @@ function enqueueGroupOp(fn) {
   return result;
 }
 async function groupTabs(tabIds, title, color) {
+  const normalIds = await normalWindowIdSet();
   const byWindow = new Map;
   for (const tabId of tabIds) {
     try {
       const tab = await chrome.tabs.get(tabId);
       if (tab.pinned || tab.id === undefined)
         continue;
+      if (!isNormalTab(tab, normalIds)) {
+        logGuard("refused to group an Incognito/private or non-normal tab", { op: "group", tabId: tab.id, windowId: tab.windowId });
+        continue;
+      }
       const bucket = byWindow.get(tab.windowId) ?? [];
       bucket.push(tab.id);
       byWindow.set(tab.windowId, bucket);
@@ -242,7 +346,8 @@ async function mergeInto(groupId, duplicates) {
   }
 }
 async function dedupeGroups() {
-  const all = await chrome.tabGroups.query({}).catch(() => []);
+  const normalIds = await normalWindowIdSet();
+  const all = (await chrome.tabGroups.query({}).catch(() => [])).filter((g) => isNormalWindowId(g.windowId, normalIds));
   const byKey = new Map();
   for (const g of all.sort((a, b) => a.id - b.id)) {
     if (!g.title)
@@ -274,18 +379,20 @@ async function restyleGroups() {
   await dedupeGroups();
 }
 async function buildHello(lane) {
-  const [tabs, targets] = await Promise.all([chrome.tabs.query({}), chrome.debugger.getTargets()]);
+  const [tabs, targets, normalIds] = await Promise.all([chrome.tabs.query({}), chrome.debugger.getTargets(), normalWindowIdSet()]);
   for (const t of targets) {
     if (t.tabId !== undefined && t.type === "page")
       targetIds.set(t.tabId, t.id);
   }
+  const normalTabs = tabs.filter((tab) => isNormalTab(tab, normalIds));
+  const normalTabIds = new Set(normalTabs.map((tab) => tab.id));
   // "claimed" lets a restarted app restore which tabs this port drives.
-  const snapshots = tabs.map(snapshot).filter((snap) => snap && visibleTo(lane, snap.tabId)).map((snap) => ({
+  const snapshots = normalTabs.map(snapshot).filter((snap) => snap && visibleTo(lane, snap.tabId)).map((snap) => ({
     ...snap,
     ...targetIds.has(snap.tabId) ? { targetId: targetIds.get(snap.tabId) } : {},
     ...claims.get(snap.tabId) === lane.port ? { claimed: true } : {}
   }));
-  const attachedTabIds = targets.filter((target) => target.attached && target.tabId !== undefined && owners.get(target.tabId)?.has(lane.port)).map((target) => target.tabId);
+  const attachedTabIds = targets.filter((target) => target.attached && target.tabId !== undefined && normalTabIds.has(target.tabId) && owners.get(target.tabId)?.has(lane.port)).map((target) => target.tabId);
   const versionMatch = /Chrome\/[\d.]+/.exec(navigator.userAgent);
   return {
     t: "hello",
@@ -395,12 +502,17 @@ async function detachFor(port, tabId) {
 async function runRpc(lane, msg) {
   switch (msg.op) {
     case "attach":
+      await normalTabOrRefuse(msg.tabId, "attach");
       await attachFor(lane, msg.tabId);
       return {};
     case "detach":
+      // Detaching is cleanup only (never exposes or drives a tab); allow it so a
+      // private tab can always be let go.
       await detachFor(lane.port, msg.tabId);
       return {};
     case "send":
+      // Refuse a command aimed at an Incognito/private or non-normal tab before anything is attached or sent.
+      await normalTabOrRefuse(msg.tabId, "send");
       // Agents work in the background: never let one pull the user's view to its tab.
       if (msg.method === "Page.bringToFront")
         return {};
@@ -410,7 +522,7 @@ async function runRpc(lane, msg) {
       return await chrome.debugger.sendCommand(msg.sessionId ? { tabId: msg.tabId, sessionId: msg.sessionId } : { tabId: msg.tabId }, msg.method, msg.params);
     case "createTab": {
       const creating = (async () => {
-        const tab = await chrome.tabs.create({ url: msg.url, active: false });
+        const tab = await createNormalTab(msg.url);
         const snap = await withTargetId(snapshot(tab));
         if (!snap)
           throw new Error("created tab has no id");
@@ -427,19 +539,30 @@ async function runRpc(lane, msg) {
       }
     }
     case "removeTab":
+      await normalTabOrRefuse(msg.tabId, "removeTab");
       await ungroupThenClose(msg.tabId);
       return {};
     case "activateTab":
+      await normalTabOrRefuse(msg.tabId, "activateTab");
       // ponytail: agents never switch the user's active tab or window focus. If a
       // "let agents bring tabs to front" option is ever wanted, gate this on a setting.
       return {};
     case "group": {
+      // Check every tab first so a mixed request can't claim normal tabs before being refused.
+      for (const tabId of msg.tabIds)
+        await normalTabOrRefuse(tabId, "group");
       const mine = msg.tabIds.filter((tabId) => claim(lane, tabId));
       const look = laneLook(lane.port);
       return await enqueueGroupOp(() => groupTabs(mine, look.title, look.color));
     }
     case "ungroup": {
-      const mine = msg.tabIds.filter((tabId) => claims.get(tabId) === lane.port);
+      const mine = [];
+      for (const tabId of msg.tabIds) {
+        if (claims.get(tabId) !== lane.port)
+          continue;
+        await normalTabOrRefuse(tabId, "ungroup");
+        mine.push(tabId);
+      }
       await enqueueGroupOp(() => chrome.tabs.ungroup(mine).catch(() => {}));
       await Promise.all(mine.map(release));
       return {};
@@ -539,21 +662,33 @@ async function adoptSpawned(tabId, sourceTabId) {
   const owner = claims.get(sourceTabId);
   if (owner === undefined || claims.has(tabId) || !lanes.has(owner))
     return;
+  const spawned = await chrome.tabs.get(tabId).catch(() => null);
+  const normalIds = await normalWindowIdSet();
+  if (!spawned || !isNormalTab(spawned, normalIds))
+    return;
+  verifiedNormalTabs.add(tabId);
   claim(lanes.get(owner), tabId);
   createdTabs.set(tabId, owner);
   saveTabState();
-  const snap = await chrome.tabs.get(tabId).then(snapshot, () => null).then(withTargetId);
+  const snap = await withTargetId(snapshot(spawned));
   if (snap)
     postTab("tabUpdated", snap);
 }
 function postTab(t, snap) {
+  if (!snap || snap.incognito === true)
+    return;
   postVisible(snap.tabId, { t, tab: claims.has(snap.tabId) ? { ...snap, claimed: true } : snap });
 }
 chrome.webNavigation.onCreatedNavigationTarget.addListener(({ sourceTabId, tabId }) => void adoptSpawned(tabId, sourceTabId));
 chrome.tabs.onCreated.addListener(async (tab) => {
   await Promise.allSettled([...inflightCreates]);
+  if (tab.incognito === true)
+    return;
   if (tab.id !== undefined && tab.openerTabId !== undefined)
     await adoptSpawned(tab.id, tab.openerTabId);
+  const normalIds = await normalWindowIdSet();
+  if (!isNormalTab(tab, normalIds))
+    return;
   const snap = await withTargetId(snapshot(tab));
   if (snap)
     postTab("tabCreated", snap);
@@ -565,6 +700,8 @@ chrome.tabs.onActivated.addListener(({ tabId }) => {
   }
 });
 chrome.tabs.onUpdated.addListener(async (_tabId, _changeInfo, tab) => {
+  if (tab.incognito === true)
+    return;
   const snap = await withTargetId(snapshot(tab));
   if (snap)
     postTab("tabUpdated", snap);
@@ -575,10 +712,18 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   targetIds.delete(tabId);
   createdTabs.delete(tabId);
   seenTabs.delete(tabId);
+  verifiedNormalTabs.delete(tabId);
   if (claims.delete(tabId))
     refreshStatus();
   saveTabState();
 });
+if (chrome.windows?.onFocusChanged?.addListener) {
+  chrome.windows.onFocusChanged.addListener((windowId) => {
+    if (windowId === chrome.windows.WINDOW_ID_NONE)
+      return;
+    chrome.windows.get(windowId).then((win) => rememberMainWindow(win)).catch(() => {});
+  });
+}
 chrome.alarms.create("amtu-keepalive", { periodInMinutes: 0.5 });
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === "amtu-keepalive")
@@ -591,7 +736,7 @@ chrome.storage.onChanged.addListener((_changes, areaName) => {
 chrome.action.onClicked.addListener(() => void chrome.runtime.openOptionsPage());
 chrome.runtime.onInstalled.addListener(({ reason }) => {
   if (reason === "install")
-    chrome.tabs.create({ url: "welcome.html" });
+    createNormalTab("welcome.html").catch(() => {});
   start();
 });
 chrome.runtime.onStartup.addListener(() => void start());

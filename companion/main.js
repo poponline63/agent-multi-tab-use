@@ -16,7 +16,7 @@ import { basename, join } from "node:path";
 import { isLocalHost, isLocalOrigin, startRelayServer } from "./relay/server.ts";
 import trayExe from "./tray/tray.exe" with { type: "file" };
 
-const VERSION = "1.7.2";
+const VERSION = "1.7.3";
 const HUB_PORT = Number(process.env.AMTU_HUB_PORT || 9223);
 const SCAN_FROM = Number(process.env.AMTU_SCAN_FROM || 9224);
 const SCAN_COUNT = 300;
@@ -335,6 +335,7 @@ const HELP = {
 // Short guide served at /agent-guide and written next to the log, so any agent on the PC can find it.
 const AGENT_GUIDE = `Agent Multi Tab Use: drive the user's real, logged-in Chrome without fighting other agents.
 Always use this for browser work on this PC. Never launch your own Chrome and never use port 9222 or 9226.
+Tabs always open in the user's main normal Chrome window; Incognito/private windows and other profiles are refused.
 
 1. Claim your own port (same "agent" name = same port and the same tab group back, so retries are safe):
    POST ${HUB}/claim  {"agent":"<your-fixed-name>","group":"<Your Name>"}
@@ -465,7 +466,10 @@ try {
 			if (!isLocalHost(req.headers.get("host"), HUB_PORT)) return Response.json({ error: `Forbidden: use ${HUB}` }, { status: 403 });
 			if (url.pathname === "/ext") {
 				if (!origin?.startsWith("chrome-extension://")) return new Response("Forbidden", { status: 403 });
-				return srv.upgrade(req, { data: { origin } }) ? undefined : new Response("websocket upgrade required", { status: 426 });
+				// The extension adds one random id per Chrome profile (chrome.storage.local), so a
+				// second Chrome profile running AMTU can't replace the connected one.
+				const profile = url.searchParams.get("profile") || "";
+				return srv.upgrade(req, { data: { origin, profile } }) ? undefined : new Response("websocket upgrade required", { status: 426 });
 			}
 			// Web pages send their own Origin; local agents send none or this app's own address.
 			// The connected extension's own pages (its dashboard) may call the API too.
@@ -487,9 +491,23 @@ try {
 			// Screenshots travel base64-encoded through this socket.
 			maxPayloadLength: 256 * 1024 * 1024,
 			open(ws) {
-				// One browser at a time: a second Chrome profile (or another extension)
-				// can't take over while the first is connected. The same extension
-				// reconnecting (worker restart) replaces its old socket.
+				// One browser profile at a time: a second Chrome profile (or another extension)
+				// can't take over while the first is connected. The same extension reconnecting
+				// (worker restart) replaces its old socket. A connection without a profile id is
+				// accepted only when no identified profile is connected (an older extension version
+				// reconnecting right as the hub updates).
+				const incomingProfile = typeof ws.data.profile === "string" ? ws.data.profile : "";
+				const connectedProfile = typeof ext?.data.profile === "string" ? ext.data.profile : "";
+				if (ext && incomingProfile && connectedProfile && incomingProfile !== connectedProfile) {
+					log("refused a connection from a different Chrome profile", { origin: ws.data.origin, connected: connectedProfile.slice(0, 8), incoming: incomingProfile.slice(0, 8) });
+					ws.close(4009, "another Chrome profile is already connected");
+					return;
+				}
+				if (ext && connectedProfile && !incomingProfile) {
+					log("refused a connection without a Chrome profile id while another profile is connected", { origin: ws.data.origin });
+					ws.close(4009, "another Chrome profile is already connected");
+					return;
+				}
 				if (ext && ext.data.origin !== ws.data.origin) {
 					log("refused a second browser connection", { origin: ws.data.origin, connected: ext.data.origin });
 					ws.close(4009, "another browser is already connected");
@@ -500,7 +518,7 @@ try {
 					ext.close();
 				}
 				ext = ws;
-				log("extension connected", { origin: ws.data.origin });
+				log("extension connected", { origin: ws.data.origin, ...(incomingProfile ? { profile: incomingProfile.slice(0, 8) } : {}) });
 				ws.send(JSON.stringify({ t: "hello", app: "Agent Multi Tab Use", version: VERSION }));
 				scannedAt = 0;
 				scanForeign();

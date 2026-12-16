@@ -1,15 +1,20 @@
 ﻿// Self-check: runs the real hub (on test port 9299 and test ports 9724+, so it never\n// touches the live extension or relays) + the extension's hub-client.js against an in-memory
 // chrome.storage, then drives the agent API. Usage: bun selftest.js (from companion/)
 // "--lease" runs only the idle-lease check, on its own hub (the main run calls it).
+import { existsSync, readFileSync, unlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const LEASE = process.argv.includes("--lease");
+const LOG_FILE = join(tmpdir(), `amtu-selftest-${process.pid}.log`);
 const TEST_HUB = LEASE ? 9298 : 9299;
 const SCAN_FROM = LEASE ? 9824 : 9724;
 const FOREIGN = 9729;
 const store = { ports: LEASE ? [9824] : [9724, 9725, 9726], leases: {}, groupColors: {} };
 const removedTabs = [];
 const sentMethods = [];
+const createTabCalls = [];
+let createTabOverride = null;
 // A stand-in for Chrome behind the extension: tabs per port, answers attach/send/createTab.
 const fakeTabs = new Map();
 let nextTab = 100;
@@ -21,9 +26,15 @@ function fakeExtension(port, msg) {
 	if (msg?.t !== "rpc") return;
 	const reply = (result) => hubSend({ t: "lane", port, msg: { t: "rpcResult", id: msg.id, ok: true, result } });
 	if (msg.op === "createTab") {
-		const tab = { tabId: nextTab++, url: msg.url, title: "", active: false, windowId: 1, pinned: false, groupId: -1 };
+		createTabCalls.push(msg.url);
+		if (createTabOverride) return createTabOverride(reply, msg);
+		const tab = { tabId: nextTab++, url: msg.url, title: "", active: false, windowId: 1, pinned: false, groupId: -1, incognito: false };
 		fakeTabs.set(port, [...(fakeTabs.get(port) ?? []), tab]);
 		return reply({ tab });
+	}
+	if (msg.op === "removeTab") {
+		removedTabs.push(msg.tabId);
+		return reply({});
 	}
 	if (msg.op === "send") sentMethods.push(msg.method);
 	if (msg.op === "send" && msg.method === "Runtime.evaluate") return reply({ result: { type: "string", value: `tab ${msg.tabId} says hi` } });
@@ -81,6 +92,7 @@ const hub = Bun.spawn([process.execPath, join(import.meta.dir, "main.js")], {
 		AMTU_LEASE_IDLE_MS: LEASE ? "800" : "3600000",
 		AMTU_UNLEASED_IDLE_MS: LEASE ? "800" : "3600000",
 		AMTU_EXPIRY_CHECK_MS: LEASE ? "300" : "3600000",
+		AMTU_LOG_FILE: LOG_FILE,
 		// Windows takes ~2s to refuse a closed localhost port, longer than the probe waits.
 		// A 1 ms probe reproduces that here: every probe of a free port times out.
 		AMTU_PROBE_MS: "1",
@@ -273,6 +285,33 @@ try {
 	await new Promise((resolve) => setTimeout(resolve, 300));
 	const after = await send("Runtime.evaluate", { expression: "1" }, attached.result?.sessionId);
 	assert(/says hi/.test(after.result?.result?.value ?? "") && sentMethods.filter((m) => m === "Page.enable").length >= 2, `Chrome dropping the debugger twice in a row (a password manager's frames) reattaches, replays Page.enable, same session: ${JSON.stringify(after.result ?? after.error)}`);
+
+	// ---- Incognito/private context and non-normal profile guards ----
+	const newCtx = await send("Target.createBrowserContext", {});
+	assert(newCtx.error && /Refused:.*Incognito\/private/.test(newCtx.error.message), `Target.createBrowserContext (an Incognito/private context) is refused with a clear error: ${newCtx.error?.message}`);
+	const createCountBefore = createTabCalls.length;
+	const badCtx = await send("Target.createTarget", { url: "https://blocked.example", browserContextId: "incognito-or-other-profile-context" });
+	assert(badCtx.error && /Refused:.*Incognito\/private/.test(badCtx.error.message) && createTabCalls.length === createCountBefore, `Target.createTarget with a non-default browserContextId is refused and creates nothing: ${badCtx.error?.message}`);
+	const defaultCtx = await send("Target.createTarget", { url: "https://ok.example", browserContextId: "agent-multi-tab-use-default" });
+	assert(!defaultCtx.error && createTabCalls.at(-1) === "https://ok.example", "the one normal-profile context id stays accepted for compatibility");
+	hubSend({ t: "lane", port: cdpPort, msg: { t: "tabCreated", tab: { tabId: 990, url: "https://private-announced.example", title: "Private", active: false, windowId: 99, pinned: false, groupId: -1, incognito: true } } });
+	await Bun.sleep(100);
+	const targetsNow = await send("Target.getTargets", {});
+	const listedNow = await fetch(`http://127.0.0.1:${cdpPort}/json/list`).then((r) => r.json());
+	assert(!targetsNow.result?.targetInfos?.some((t) => t.url === "https://private-announced.example") && !listedNow.some((t) => t.url === "https://private-announced.example"), "bridge ignores and never lists an Incognito tab announced by the extension");
+	createTabOverride = (reply, msg) => reply({ tab: { tabId: 991, url: msg.url, title: "", active: false, windowId: 99, pinned: false, groupId: -1, incognito: true } });
+	const leaked = await send("Target.createTarget", { url: "https://would-be-private.example" });
+	createTabOverride = null;
+	assert(leaked.error && /Refused:.*Incognito\/private/.test(leaked.error.message) && removedTabs.includes(991), `if the extension reports a created tab as Incognito, the bridge closes it and refuses: ${leaked.error?.message}`);
+	const logText = existsSync(LOG_FILE) ? readFileSync(LOG_FILE, "utf8") : "";
+	assert(
+		/refused a request for an Incognito\/private or non-normal browser context/.test(logText) &&
+			/refused Target\.createBrowserContext/.test(logText) &&
+			/ignored an Incognito\/private tab/.test(logText) &&
+			/refused Target\.createTarget: created tab was not in the normal Chrome profile/.test(logText),
+		"the bridge logs every refused Incognito/private context or tab",
+	);
+	assert(!logText.includes("blocked.example") && !logText.includes("would-be-private.example"), "guard log lines never contain the refused URL");
 	await api("/release", { agent: "cdp-test", all: true });
 	claims.clear();
 	const connected = await api("/claim", { agent: "after-cdp" });
@@ -290,6 +329,9 @@ try {
 	const intruderCode = await new Promise((resolve) => (intruder.onclose = (e) => resolve(e.code)));
 	assert(intruderCode === 4009, "a second browser/extension can't take over while one is connected");
 	assert((await api("/status")).chromeConnected === true, "and the first one stays connected");
+	const otherProfile = new RealWS(`ws://127.0.0.1:${TEST_HUB}/ext?profile=other-chrome-profile`, { headers: { Origin: "chrome-extension://selftest" } });
+	const otherProfileCode = await new Promise((resolve) => (otherProfile.onclose = (e) => resolve(e.code)));
+	assert(otherProfileCode === 4009 && (await api("/status")).chromeConnected === true, "a second Chrome profile (different profile id) can't take over the hub connection");
 	const held = (await api("/claim", { agent: "holder" })).port;
 	const anon = await api("/release", { port: held });
 	assert(/held by holder; send "agent"/.test(anon.error ?? ""), "release without the holder's agent name is refused");
@@ -308,6 +350,7 @@ try {
 } finally {
 	hub.kill();
 	other?.stop(true);
+	try { unlinkSync(LOG_FILE); } catch {}
 	process.exit();
 }
 

@@ -119,6 +119,7 @@ Each port also serves the standard DevTools endpoints: `GET /json/version`, `GET
 - **Web pages can't use it.** Requests carrying a website's `Origin` are refused.
 - Requests must be addressed to `127.0.0.1` or `localhost` by name, which blocks DNS-rebinding tricks.
 - One browser connection at a time: while your Chrome is connected, another extension or profile can't take its place.
+- **Normal Chrome window only.** Agents open tabs only in your main normal Chrome window/profile. Incognito/private windows and other profiles are ignored, and requests aimed at them are refused and logged with a clear error. The extension manifest also sets `"incognito": "not_allowed"`.
 - Agents can't close your browser, grant site permissions, or switch your active tab.
 - **Any program on your PC can reach the ports while the app runs**, the same as Chrome's own `--remote-debugging-port`. Quit the app when you don't want agents in your browser.
 - Chrome shows a "started debugging this browser" bar on tabs agents control. That's expected.

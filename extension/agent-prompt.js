@@ -11,6 +11,8 @@ function buildAgentPrompt({ claimBody, groupName, shareTabs }) {
 		: "You can only see tabs you opened. The user's own tabs are private and invisible to you. Always open a new tab for your work.";
 	return `You can control the user's real Chrome browser (their own profile, logged in) through Agent Multi Tab Use.
 Every agent gets its own port ("lane") and its own tab group. Everything runs locally on this PC.
+Tabs always open in the user's main normal Chrome window; Incognito/private windows and other browser
+profiles are never used. Requests aimed at them are refused with a clear error.
 
 STEP 1: CLAIM YOUR PORT
   POST ${HUB}/claim   body: ${body}

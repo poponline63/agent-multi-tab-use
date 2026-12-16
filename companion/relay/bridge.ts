@@ -93,6 +93,8 @@ class TabState {
 	groupId: number;
 	/** Chrome put the tab to sleep (Memory Saver); it can't answer CDP until the user wakes it. */
 	sleeping = false;
+	/** True when Chrome put this tab in an Incognito/private window. Never exposed or driven. */
+	incognito = false;
 	/** Whether `chrome.debugger` is currently attached to this tab. */
 	attached = false;
 	/** Set when Chrome refuses the tab outright or the user cancelled the debugger; cleared on navigation. */
@@ -129,6 +131,7 @@ class TabState {
 		this.pinned = snap.pinned;
 		this.groupId = snap.groupId;
 		this.sleeping = snap.sleeping === true;
+		this.incognito = snap.incognito === true;
 	}
 
 	update(snap: TabSnapshot): void {
@@ -139,6 +142,7 @@ class TabState {
 		this.pinned = snap.pinned;
 		this.groupId = snap.groupId;
 		this.sleeping = snap.sleeping === true;
+		if (snap.incognito === true) this.incognito = true;
 	}
 }
 
@@ -302,6 +306,11 @@ export class RelayBridge {
 	/** `PUT /json/new`: open a tab with no CDP connection involved. It counts as driven (grouped) until closed. */
 	async createTabForHttp(url: string): Promise<Record<string, string | number>> {
 		const result = (await this.#rpc({ op: "createTab", url })) as { tab: TabSnapshot };
+		if (!result?.tab || result.tab.incognito === true) {
+			if (result?.tab?.tabId !== undefined) await this.#rpc({ op: "removeTab", tabId: result.tab.tabId }).catch(() => {});
+			this.#log("refused /json/new: created tab was not in the normal Chrome profile");
+			throw new Error("Refused: the new tab would be in an Incognito/private or non-normal window. Agent Multi Tab Use only opens tabs in the user's main normal Chrome window.");
+		}
 		this.#onTabUpsert(result.tab);
 		this.#laneClaims.add(result.tab.tabId);
 		const tab = this.#tabs.get(result.tab.tabId);
@@ -393,6 +402,11 @@ export class RelayBridge {
 		const seen = new Set<number>();
 		const attachedNow = new Set(msg.attachedTabIds);
 		for (const snap of msg.tabs) {
+			if (snap.incognito === true) {
+				this.#onTabRemoved(snap.tabId);
+				this.#log("ignored an Incognito/private tab from the extension", { tabId: snap.tabId });
+				continue;
+			}
 			seen.add(snap.tabId);
 			this.#onTabUpsert(snap, { silent: true });
 			// The extension remembers which tabs this port drives; after an app
@@ -486,6 +500,19 @@ export class RelayBridge {
 	// ---- command routing -------------------------------------------------------
 
 	async #handleCdpCommand(conn: CdpConnection, msg: CdpCommand): Promise<void> {
+		// Guard: only the user's one normal Chrome profile/context is allowed. Refuse any
+		// request naming another browser context (an Incognito/private context or a
+		// separate profile) instead of silently falling back to the default one.
+		const ctx = msg.params?.browserContextId;
+		if (ctx !== undefined && ctx !== null && ctx !== "" && ctx !== DEFAULT_CONTEXT_ID) {
+			this.#log("refused a request for an Incognito/private or non-normal browser context", { conn: conn.id, method: msg.method });
+			this.#replyError(
+				conn,
+				msg,
+				"Refused: Agent Multi Tab Use only works in the user's main normal Chrome window/profile. Incognito/private contexts and other browser profiles are not allowed.",
+			);
+			return;
+		}
 		const sessionId = msg.sessionId;
 		if (!sessionId) {
 			await this.#handleBrowserCommand(conn, msg);
@@ -572,7 +599,7 @@ export class RelayBridge {
 	 */
 	#claimTab(conn: CdpConnection, tabId: number): void {
 		const tab = this.#tabs.get(tabId);
-		if (!tab) return;
+		if (!tab || tab.incognito) return;
 		if (!conn.claims.has(tabId)) {
 			conn.claims.add(tabId);
 			this.#log("tab claimed", { conn: conn.id, tabId });
@@ -745,6 +772,16 @@ export class RelayBridge {
 				const url =
 					typeof msg.params?.url === "string" && msg.params.url.length > 0 ? msg.params.url : "about:blank";
 				const result = (await this.#rpc({ op: "createTab", url })) as { tab: TabSnapshot };
+				if (!result?.tab || result.tab.incognito === true) {
+					if (result?.tab?.tabId !== undefined) await this.#rpc({ op: "removeTab", tabId: result.tab.tabId }).catch(() => {});
+					this.#log("refused Target.createTarget: created tab was not in the normal Chrome profile", { conn: conn.id });
+					this.#replyError(
+						conn,
+						msg,
+						"Refused: the new tab would be in an Incognito/private or non-normal window. Agent Multi Tab Use only opens tabs in the user's main normal Chrome window.",
+					);
+					return;
+				}
 				this.#onTabUpsert(result.tab);
 				// Creating a tab is an explicit act of driving it.
 				this.#claimTab(conn, result.tab.tabId);
@@ -808,7 +845,12 @@ export class RelayBridge {
 				this.#reply(conn, msg, {});
 				return;
 			case "Target.createBrowserContext":
-				this.#replyError(conn, msg, "Browser contexts are not supported by Agent Multi Tab Use");
+				this.#log("refused Target.createBrowserContext (Incognito/private contexts are not allowed)", { conn: conn.id });
+				this.#replyError(
+					conn,
+					msg,
+					"Refused: Agent Multi Tab Use does not allow Incognito/private or separate browser contexts. Agents can only use the user's main normal Chrome window/profile.",
+				);
 				return;
 			default:
 				this.#replyError(conn, msg, `'${msg.method}' wasn't found`, CDP_ERROR_METHOD_NOT_FOUND);
@@ -917,6 +959,11 @@ export class RelayBridge {
 	}
 
 	#onTabUpsert(snap: TabSnapshot, opts: { silent?: boolean } = {}): void {
+		if (snap.incognito === true) {
+			this.#onTabRemoved(snap.tabId);
+			this.#log("ignored an Incognito/private tab from the extension", { tabId: snap.tabId });
+			return;
+		}
 		rememberRealPageId(snap.tabId, snap.targetId);
 		let tab = this.#tabs.get(snap.tabId);
 		if (!tab) {
@@ -1140,6 +1187,7 @@ export class RelayBridge {
 	}
 
 	#eligible(tab: TabState): boolean {
+		if (tab.incognito) return false;
 		if (tab.banned) return false;
 		// A sleeping tab an agent owns is woken on attach; other sleeping tabs stay hidden.
 		if (tab.sleeping && !this.#claimed(tab.tabId)) return false;

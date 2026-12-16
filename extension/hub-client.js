@@ -17,6 +17,35 @@ var POOL_SPARE = 3;
 var SUB_SEPARATOR = " › ";
 var OP_TIMEOUT_MS = 9000;
 
+// AMTU drives only the user's normal (non-incognito) Chrome windows. Chrome's
+// default spanning mode lets an extension that has "Allow in Incognito" turned
+// on see and create tabs in private windows too; these helpers keep every tab
+// list, event and RPC out of them.
+async function normalWindowIdSet() {
+  try {
+    if (!chrome.windows?.getAll)
+      return null;
+    const wins = await chrome.windows.getAll({ windowTypes: ["normal"] });
+    if (!Array.isArray(wins))
+      return null;
+    return new Set(wins.filter((w) => w && w.type === "normal" && w.incognito !== true).map((w) => w.id));
+  } catch {
+    return null;
+  }
+}
+function isNormalTab(tab, normalIds) {
+  if (!tab || tab.id === undefined)
+    return false;
+  if (tab.incognito === true)
+    return false;
+  if (normalIds && !normalIds.has(tab.windowId))
+    return false;
+  return true;
+}
+function isNormalWindowId(windowId, normalIds) {
+  return !normalIds || normalIds.has(windowId);
+}
+
 // Chrome APIs that can wait on the user (a "Leave site?" prompt holds tabs.remove) must
 // never hold up everything queued behind them.
 function withTimeout(promise, ms, what) {
@@ -230,9 +259,13 @@ var hubOps = {
     await chrome.storage.local.set({ shareTabs: true });
     return { shareTabs: true, message: "Done: agents can now see your own tabs. Turn it off anytime with shareTabs:false or in the extension." };
   },
-  // Every Chrome tab group, with which tabs agents opened (and whether the user has looked at them).
+  // Every normal-window Chrome tab group, with which tabs agents opened (and whether the user has looked at them).
+  // Incognito/private windows are ignored completely.
   async groups() {
-    const [groups, tabs] = await Promise.all([chrome.tabGroups.query({}), chrome.tabs.query({})]);
+    const normalIds = await normalWindowIdSet();
+    const [allGroups, allTabs] = await Promise.all([chrome.tabGroups.query({}), chrome.tabs.query({})]);
+    const groups = allGroups.filter((g) => isNormalWindowId(g.windowId, normalIds));
+    const tabs = allTabs.filter((t) => isNormalTab(t, normalIds));
     return {
       groups: groups.map((g) => {
         const mine = tabs.filter((t) => t.groupId === g.id);
@@ -286,7 +319,7 @@ var hubOps = {
           await releasePortTabs(port);
       }
     }
-    const after = dryRun ? before : (await chrome.tabGroups.query({})).length;
+    const after = dryRun ? before : (await hubOps.groups()).groups.length;
     return { dryRun, groupsBefore: before, groupsAfter: after, removed, closedTabs, ungroupedTabs, releasedPorts: [...releasedPorts] };
   },
   async group({ name, parent, color } = {}) {
@@ -361,68 +394,90 @@ function redeemConfirm(confirm, key) {
   return true;
 }
 
+// One random id per Chrome profile (chrome.storage.local is per profile): lets
+// the hub refuse a second Chrome profile replacing the connected one.
+function getProfileId() {
+  return chrome.storage.local.get({ profileId: "" }).then(async (stored) => {
+    if (typeof stored?.profileId === "string" && stored.profileId)
+      return stored.profileId;
+    const id = crypto.randomUUID();
+    await chrome.storage.local.set({ profileId: id });
+    return id;
+  }).catch(() => "");
+}
+var hubConnecting = null;
 function connectHub() {
   if (hub.ws && (hub.ws.readyState === WebSocket.OPEN || hub.ws.readyState === WebSocket.CONNECTING))
     return;
-  const socket = new WebSocket(HUB_URL);
-  hub.ws = socket;
-  socket.onopen = () => {
-    hub.delay = 1000;
-    clearInterval(hub.ping ?? undefined);
-    hub.ping = setInterval(() => hubSend({ t: "ping" }), 20000);
-    pushPortsToHub();
-    chrome.storage.session.set({ hubOnline: true }).catch(() => {});
-  };
-  socket.onmessage = (event) => {
-    let msg;
-    try {
-      msg = JSON.parse(event.data);
-    } catch {
+  if (hubConnecting)
+    return;
+  hubConnecting = getProfileId().then((profileId) => {
+    hubConnecting = null;
+    if (hub.ws && (hub.ws.readyState === WebSocket.OPEN || hub.ws.readyState === WebSocket.CONNECTING))
       return;
-    }
-    if (msg.t) {
-      if (msg.t === "lane")
-        handleRelayMessage(lanes.get(msg.port), msg.msg);
-      if (msg.t === "laneOpen")
-        laneOpened(msg.port);
-      if (msg.t === "foreign")
-        chrome.storage.session.set({ foreignPorts: msg.ports }).catch(() => {});
-      if (msg.t === "hello")
-        chrome.storage.session.set({ appVersion: msg.version }).catch(() => {});
-      // The app was updated along with the extension's files: load the new files.
-      if (msg.t === "reload")
-        chrome.runtime.reload();
-      return;
-    }
-    const op = hubOps[msg.op];
-    // Ops run one at a time, and one that hangs (Chrome waiting on a dialog) gives up after
-    // OP_TIMEOUT_MS so the queue moves on. In 1.6 a single stuck release left every later
-    // claim, status and idle sweep unanswered until Chrome restarted.
-    hubQueue = hubQueue.then(async () => {
-      const started = Date.now();
+    const socket = new WebSocket(HUB_URL + (profileId ? `?profile=${encodeURIComponent(profileId)}` : ""));
+    hub.ws = socket;
+    socket.onopen = () => {
+      hub.delay = 1000;
+      clearInterval(hub.ping ?? undefined);
+      hub.ping = setInterval(() => hubSend({ t: "ping" }), 20000);
+      pushPortsToHub();
+      chrome.storage.session.set({ hubOnline: true }).catch(() => {});
+    };
+    socket.onmessage = (event) => {
+      let msg;
       try {
-        if (!op)
-          throw new Error(`unknown op ${msg.op}`);
-        hubSend({ id: msg.id, ok: true, result: await withTimeout(op(msg.args), OP_TIMEOUT_MS, msg.op) });
-      } catch (err) {
-        hubSend({ id: msg.id, ok: false, error: err instanceof Error ? err.message : String(err) });
+        msg = JSON.parse(event.data);
+      } catch {
+        return;
       }
-      if (Date.now() - started > 3000)
-        hubSend({ t: "log", message: `slow op ${msg.op}`, data: { ms: Date.now() - started } });
-    });
-  };
-  socket.onclose = () => {
-    if (hub.ws !== socket)
-      return;
-    hub.ws = null;
-    clearInterval(hub.ping ?? undefined);
-    lanesClosed();
-    chrome.storage.session.set({ hubOnline: false }).catch(() => {});
-    // ponytail: while the app is down this is the only connection retrying; a 5s cap
-    // means Chrome links up within seconds of the app starting (one log line per retry).
-    const delay = hub.delay;
-    hub.delay = Math.min(hub.delay * 2, 5000);
-    setTimeout(connectHub, delay);
-  };
-  socket.onerror = () => socket.close();
+      if (msg.t) {
+        if (msg.t === "lane")
+          handleRelayMessage(lanes.get(msg.port), msg.msg);
+        if (msg.t === "laneOpen")
+          laneOpened(msg.port);
+        if (msg.t === "foreign")
+          chrome.storage.session.set({ foreignPorts: msg.ports }).catch(() => {});
+        if (msg.t === "hello")
+          chrome.storage.session.set({ appVersion: msg.version }).catch(() => {});
+        // The app was updated along with the extension's files: load the new files.
+        if (msg.t === "reload")
+          chrome.runtime.reload();
+        return;
+      }
+      const op = hubOps[msg.op];
+      // Ops run one at a time, and one that hangs (Chrome waiting on a dialog) gives up after
+      // OP_TIMEOUT_MS so the queue moves on. In 1.6 a single stuck release left every later
+      // claim, status and idle sweep unanswered until Chrome restarted.
+      hubQueue = hubQueue.then(async () => {
+        const started = Date.now();
+        try {
+          if (!op)
+            throw new Error(`unknown op ${msg.op}`);
+          hubSend({ id: msg.id, ok: true, result: await withTimeout(op(msg.args), OP_TIMEOUT_MS, msg.op) });
+        } catch (err) {
+          hubSend({ id: msg.id, ok: false, error: err instanceof Error ? err.message : String(err) });
+        }
+        if (Date.now() - started > 3000)
+          hubSend({ t: "log", message: `slow op ${msg.op}`, data: { ms: Date.now() - started } });
+      });
+    };
+    socket.onclose = () => {
+      if (hub.ws !== socket)
+        return;
+      hub.ws = null;
+      clearInterval(hub.ping ?? undefined);
+      lanesClosed();
+      chrome.storage.session.set({ hubOnline: false }).catch(() => {});
+      // ponytail: while the app is down this is the only connection retrying; a 5s cap
+      // means Chrome links up within seconds of the app starting (one log line per retry).
+      const delay = hub.delay;
+      hub.delay = Math.min(hub.delay * 2, 5000);
+      setTimeout(connectHub, delay);
+    };
+    socket.onerror = () => socket.close();
+  }).catch(() => {
+    hubConnecting = null;
+    setTimeout(connectHub, hub.delay);
+  });
 }
