@@ -306,6 +306,30 @@ try {
 	const blankTab = await chrome.tabs.create({ url: "about:blank", active: false, windowId: 5 });
 	const reused = await runRpc({ port: 9242, open: true }, { op: "createTab", url: "https://reused.example" });
 	assert(reused.tab.tabId === blankTab.id && reused.tab.url === "https://reused.example" && fake.store.local.amtuIncognitoWindowId === undefined, "incognito lane reuses the hub-opened blank tab instead of leaving a stray blank tab/window");
+	// ---- tab removal isolation: lane cannot remove another agent's tab ----
+	fake = await boot({});
+	const laneX = { port: 9245, open: true };
+	const laneY = { port: 9246, open: true };
+	lanes.set(9245, laneX).set(9246, laneY);
+	const createdX = await runRpc(laneX, { op: "createTab", url: "https://x-agent.example" });
+	let crossRemoveErr = "";
+	await runRpc(laneY, { op: "removeTab", tabId: createdX.tab.tabId }).catch((e) => (crossRemoveErr = e.message));
+	assert(/owned by another agent/.test(crossRemoveErr), "removeTab refuses to close a tab owned by another agent");
+	assert(fake.tabs.has(createdX.tab.tabId), "the other agent's tab was not removed");
+
+	// ---- release with shareTabs:true sends tabUpdated to owner lane ----
+	const ownerPosted = [];
+	laneX.open = true;
+	const origHubSend = globalThis.hubSend;
+	globalThis.hubSend = (msg) => {
+		if (msg.t === "lane" && msg.port === 9245) ownerPosted.push(msg.msg);
+		origHubSend?.(msg);
+	};
+	await release(createdX.tab.tabId);
+	globalThis.hubSend = origHubSend;
+	const updatedMsg = ownerPosted.find((m) => m.t === "tabUpdated" && m.tab?.tabId === createdX.tab.tabId);
+	assert(updatedMsg?.tab?.claimed === false, "releasing a tab notifies owner lane with tabUpdated (claimed: false)");
+
 	console.log("\nall extension checks passed");
 } catch (err) {
 	console.error(err.stack ?? err.message);

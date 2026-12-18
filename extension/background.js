@@ -336,6 +336,8 @@ async function release(tabId) {
   for (const lane of lanes.values()) {
     if (lane.port !== owner && visibleTo(lane, tabId))
       post(lane, { t: "tabCreated", tab: snap });
+    else if (lane.port === owner && visibleTo(lane, tabId))
+      post(lane, { t: "tabUpdated", tab: { ...snap, claimed: false } });
   }
 }
 async function refreshStatus() {
@@ -605,6 +607,12 @@ async function runRpc(lane, msg) {
     }
     case "removeTab":
       await contextTabOrRefuse(msg.tabId, "removeTab");
+      if (claims.has(msg.tabId) && claims.get(msg.tabId) !== lane.port) {
+        throw new Error(`Refused: tab ${msg.tabId} is owned by another agent`);
+      }
+      if (!visibleTo(lane, msg.tabId)) {
+        throw new Error(`Refused: tab ${msg.tabId} is not visible to port ${lane.port}`);
+      }
       await ungroupThenClose(msg.tabId);
       await closeMarkedIncognitoWindowIfIdle().catch(() => {});
       return {};

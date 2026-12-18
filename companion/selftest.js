@@ -42,7 +42,7 @@ function fakeExtension(port, msg) {
 	}
 	if (msg.op === "send") sentMethods.push(msg.method);
 	if (msg.op === "send" && msg.method === "Runtime.evaluate") return reply({ result: { type: "string", value: `tab ${msg.tabId} says hi` } });
-	if (msg.op === "group") return reply({ grouped: {} });
+	if (msg.op === "group") return reply({ grouped: Object.fromEntries(msg.tabIds.map((id) => [String(id), 10])) });
 	reply({});
 }
 Object.assign(globalThis, {
@@ -328,6 +328,69 @@ try {
 		"the bridge logs every refused Incognito/private context or tab",
 	);
 	assert(!logText.includes("blocked.example") && !logText.includes("would-be-private.example"), "guard log lines never contain the refused URL");
+
+	// ---- PUT /json/new assigns and returns real groupId without stalling ----
+	const putStart = Date.now();
+	const putNew = await fetch(`http://127.0.0.1:${cdpPort}/json/new?https://example.com/http-tab`, { method: "PUT" }).then((r) => r.json());
+	const putElapsed = Date.now() - putStart;
+	assert(putNew.groupId === 10 && putElapsed < 500, `PUT /json/new groups tab and returns groupId: ${putNew.groupId} in ${putElapsed}ms`);
+	const jsonList = await fetch(`http://127.0.0.1:${cdpPort}/json/list`).then((r) => r.json());
+	const listedHttpTab = jsonList.find((t) => t.url === "https://example.com/http-tab");
+	assert(listedHttpTab?.groupId === 10, `/json/list reflects the tab's real groupId: ${listedHttpTab?.groupId}`);
+
+	// ---- Target.getTargetInfo with targetId on page session ----
+	const infoOnSession = await send("Target.getTargetInfo", { targetId: created.result?.targetId }, attached.result?.sessionId);
+	assert(infoOnSession.result?.targetInfo?.targetId === created.result?.targetId, `Target.getTargetInfo on page session returns targetInfo: ${JSON.stringify(infoOnSession.result ?? infoOnSession.error)}`);
+	const badTargetInfo = await send("Target.getTargetInfo", { targetId: "PAGE99999" });
+	assert(badTargetInfo.error && /No target with id/.test(badTargetInfo.error.message), `Target.getTargetInfo on non-existent target returns error: ${badTargetInfo.error?.message}`);
+
+	// ---- Target.closeTarget refuses non-existent or unowned target ----
+	const badClose = await send("Target.closeTarget", { targetId: "PAGE99999" });
+	assert(badClose.error && /No target with id/.test(badClose.error.message), `Target.closeTarget for non-existent target returns error: ${badClose.error?.message}`);
+
+	// ---- Target.setDiscoverTargets({ discover: false }) ----
+	await send("Target.setDiscoverTargets", { discover: false });
+	let discoverEvents = [];
+	const prevOnMsg = cdp.onmessage;
+	cdp.onmessage = (e) => {
+		const m = JSON.parse(e.data);
+		if (m.method === "Target.targetCreated") discoverEvents.push(m);
+		if (m.id) cdpWaits.get(m.id)?.(m);
+	};
+	hubSend({ t: "lane", port: cdpPort, msg: { t: "tabCreated", tab: { tabId: 888, url: "https://disc.example", title: "Disc", active: false, windowId: 1, pinned: false, groupId: -1 } } });
+	await Bun.sleep(50);
+	assert(discoverEvents.length === 0, `Target.setDiscoverTargets({ discover: false }) emits no targetCreated events: got ${discoverEvents.length}`);
+	cdp.onmessage = prevOnMsg;
+
+	// ---- an update without a claimed flag keeps the owner; claimed: false drops it ----
+	const tab888 = { tabId: 888, url: "https://disc.example", title: "Disc", active: false, windowId: 1, pinned: false, groupId: -1 };
+	const owned888 = async (extra) => {
+		hubSend({ t: "lane", port: cdpPort, msg: { t: "tabUpdated", tab: { ...tab888, ...extra } } });
+		await Bun.sleep(50);
+		return (await fetch(`http://127.0.0.1:${cdpPort}/json/list`).then((r) => r.json())).find((t) => t.url === tab888.url)?.owned;
+	};
+	assert((await owned888({ claimed: true })) === true, "claimed: true marks the tab as this port's own");
+	assert((await owned888({})) === true, "an update without the flag keeps the owner");
+	hubSend({ t: "lane", port: cdpPort, msg: { t: "tabUpdated", tab: { tabId: 888, url: "https://disc.example", title: "Disc", active: false, windowId: 1, pinned: false, groupId: -1, claimed: false } } });
+	await Bun.sleep(50);
+	const listAfterUnclaim = await fetch(`http://127.0.0.1:${cdpPort}/json/list`).then((r) => r.json());
+	const discTab = listAfterUnclaim.find((t) => t.url === "https://disc.example");
+	assert(discTab?.owned === false, `tabUpdated with claimed: false marks tab owned: false: ${discTab?.owned}`);
+
+	// ---- Target.setAutoAttach idempotency on tab session ----
+	const tabForAuto = await send("Target.createTarget", { url: "https://autoattach.example" });
+	const tabTarget = await send("Target.attachToTarget", { targetId: `TAB${tabForAuto.result?.targetId.replace(/^PAGE/, "")}`, flatten: false });
+	let autoAttachEvents = [];
+	cdp.onmessage = (e) => {
+		const m = JSON.parse(e.data);
+		if (m.method === "Target.attachedToTarget") autoAttachEvents.push(m);
+		if (m.id) cdpWaits.get(m.id)?.(m);
+	};
+	await send("Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: false }, tabTarget.result?.sessionId);
+	await send("Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: false }, tabTarget.result?.sessionId);
+	assert(autoAttachEvents.length === 1, `Target.setAutoAttach on tab session is idempotent: got ${autoAttachEvents.length} attachedToTarget event(s)`);
+	cdp.onmessage = prevOnMsg;
+
 	await api("/release", { agent: "cdp-test", all: true });
 	claims.clear();
 	const connected = await api("/claim", { agent: "after-cdp" });
