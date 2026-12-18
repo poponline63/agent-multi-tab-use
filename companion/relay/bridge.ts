@@ -572,7 +572,10 @@ export class RelayBridge {
 			await this.#handleBrowserCommand(conn, msg);
 			return;
 		}
-		if (msg.method === "Browser.getWindowForTarget" || msg.method === "Target.getTargetInfo") {
+		// The relay answers for its own target ids; Chrome's ids (frames, workers) go through to the tab.
+		const asked = msg.params?.targetId;
+		const relayTarget = !asked || (typeof asked === "string" && parseTargetId(asked) !== null);
+		if (msg.method === "Browser.getWindowForTarget" || (msg.method === "Target.getTargetInfo" && relayTarget)) {
 			await this.#handleBrowserCommand(conn, { ...msg, params: { ...msg.params, targetId: msg.params?.targetId ?? pageTargetId(tabId) } });
 			return;
 		}

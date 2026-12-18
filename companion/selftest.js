@@ -341,6 +341,9 @@ try {
 	// ---- Target.getTargetInfo with targetId on page session ----
 	const infoOnSession = await send("Target.getTargetInfo", { targetId: created.result?.targetId }, attached.result?.sessionId);
 	assert(infoOnSession.result?.targetInfo?.targetId === created.result?.targetId, `Target.getTargetInfo on page session returns targetInfo: ${JSON.stringify(infoOnSession.result ?? infoOnSession.error)}`);
+	const sentBefore = sentMethods.length;
+	await send("Target.getTargetInfo", { targetId: "0F3A-frame" }, attached.result?.sessionId);
+	assert(sentMethods.slice(sentBefore).includes("Target.getTargetInfo"), "Target.getTargetInfo for one of Chrome's own ids goes through to the tab");
 	const badTargetInfo = await send("Target.getTargetInfo", { targetId: "PAGE99999" });
 	assert(badTargetInfo.error && /No target with id/.test(badTargetInfo.error.message), `Target.getTargetInfo on non-existent target returns error: ${badTargetInfo.error?.message}`);
 
