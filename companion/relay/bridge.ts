@@ -572,7 +572,10 @@ export class RelayBridge {
 			await this.#handleBrowserCommand(conn, msg);
 			return;
 		}
-		if (msg.method === "Browser.getWindowForTarget" || (msg.method === "Target.getTargetInfo" && !msg.params?.targetId)) {
+		// The relay answers for its own target ids; Chrome's ids (frames, workers) go through to the tab.
+		const asked = msg.params?.targetId;
+		const relayTarget = !asked || (typeof asked === "string" && parseTargetId(asked) !== null);
+		if (msg.method === "Browser.getWindowForTarget" || (msg.method === "Target.getTargetInfo" && relayTarget)) {
 			await this.#handleBrowserCommand(conn, { ...msg, params: { ...msg.params, targetId: msg.params?.targetId ?? pageTargetId(tabId) } });
 			return;
 		}
@@ -666,19 +669,21 @@ export class RelayBridge {
 					this.#replyError(conn, msg, `Tab ${ref.tabId} is gone`);
 					return;
 				}
-				// Emit before replying: puppeteer's TargetManager counts page
-				// children attached before the setAutoAttach response resolves.
-				const pageSession = this.#mintSession(conn, "page", tab.tabId);
-				this.#emit(
-					conn,
-					"Target.attachedToTarget",
-					{
-						sessionId: pageSession,
-						targetInfo: this.#pageInfo(tab, true),
-						waitingForDebugger: false,
-					},
-					msg.sessionId,
-				);
+				if (conn.sessionsForTab(ref.tabId, "page").length === 0) {
+					// Emit before replying: puppeteer's TargetManager counts page
+					// children attached before the setAutoAttach response resolves.
+					const pageSession = this.#mintSession(conn, "page", tab.tabId);
+					this.#emit(
+						conn,
+						"Target.attachedToTarget",
+						{
+							sessionId: pageSession,
+							targetInfo: this.#pageInfo(tab, true),
+							waitingForDebugger: false,
+						},
+						msg.sessionId,
+					);
+				}
 				this.#reply(conn, msg, {});
 				return;
 			}
@@ -737,18 +742,24 @@ export class RelayBridge {
 				return;
 			}
 			case "Target.setDiscoverTargets": {
-				conn.discover = true;
-				for (const tab of this.#tabs.values()) {
-					if (!this.#eligible(tab)) continue;
-					tab.announced = true;
-					this.#emit(conn, "Target.targetCreated", { targetInfo: this.#tabInfo(tab, tab.attached) });
-					this.#emit(conn, "Target.targetCreated", { targetInfo: this.#pageInfo(tab, tab.attached) });
+				conn.discover = msg.params?.discover !== false;
+				if (conn.discover) {
+					for (const tab of this.#tabs.values()) {
+						if (!this.#eligible(tab)) continue;
+						tab.announced = true;
+						this.#emit(conn, "Target.targetCreated", { targetInfo: this.#tabInfo(tab, tab.attached) });
+						this.#emit(conn, "Target.targetCreated", { targetInfo: this.#pageInfo(tab, tab.attached) });
+					}
 				}
 				this.#reply(conn, msg, {});
 				return;
 			}
 			case "Target.setAutoAttach": {
-				conn.autoAttach = true;
+				conn.autoAttach = msg.params?.autoAttach !== false;
+				if (!conn.autoAttach) {
+					this.#reply(conn, msg, {});
+					return;
+				}
 				const filter = Array.isArray(msg.params?.filter) ? (msg.params.filter as Array<Record<string, unknown>>) : [];
 				conn.tabTargets = filter.some((f) => f?.type === "page" && f?.exclude === true);
 				const tabs = [...this.#tabs.values()].filter(tab => this.#eligible(tab));
@@ -816,7 +827,8 @@ export class RelayBridge {
 			}
 			case "Target.closeTarget": {
 				const parsed = typeof msg.params?.targetId === "string" ? parseTargetId(msg.params.targetId) : null;
-				if (!parsed) {
+				const tab = parsed ? this.#tabs.get(parsed.tabId) : undefined;
+				if (!parsed || !tab) {
 					this.#replyError(conn, msg, `No target with id ${String(msg.params?.targetId)}`);
 					return;
 				}
@@ -838,6 +850,10 @@ export class RelayBridge {
 					const info =
 						parsed.kind === "tab" ? this.#tabInfo(tab, tab.attached) : this.#pageInfo(tab, tab.attached);
 					this.#reply(conn, msg, { targetInfo: info });
+					return;
+				}
+				if (raw) {
+					this.#replyError(conn, msg, `No target with id ${raw}`);
 					return;
 				}
 				this.#reply(conn, msg, {
@@ -1004,6 +1020,7 @@ export class RelayBridge {
 		if (opts.silent) return;
 		// A tab the extension says this port owns (e.g. a popup an agent's page opened) is driven by it.
 		if (snap.claimed) this.#laneClaims.add(snap.tabId);
+		else if (snap.claimed === false) this.#laneClaims.delete(snap.tabId);
 		const eligible = this.#eligible(tab);
 		this.#syncTabGrouping(tab);
 		if (eligible && !tab.announced) {
@@ -1059,6 +1076,7 @@ export class RelayBridge {
 		if (tab.grouped) {
 			tab.grouped = false;
 			tab.ompGroupId = undefined;
+			tab.groupId = -1;
 			void this.#rpc({ op: "ungroup", tabIds: [tab.tabId] }).catch(() => {});
 		}
 	}
@@ -1101,6 +1119,7 @@ export class RelayBridge {
 						if (typeof groupId !== "number") continue;
 						tab.grouped = true;
 						tab.ompGroupId = groupId;
+						tab.groupId = groupId;
 					}
 					this.#log("grouped tabs", { tabIds, grouped });
 				} catch (err) {
@@ -1155,6 +1174,17 @@ export class RelayBridge {
 		conn.sessions.delete(sessionId);
 		const targetId = ref.kind === "tab" ? tabTargetId(ref.tabId) : pageTargetId(ref.tabId);
 		this.#emit(conn, "Target.detachedFromTarget", { sessionId, targetId }, parentSessionId);
+		if (ref.kind === "tab") {
+			for (const pageSession of conn.sessionsForTab(ref.tabId, "page")) {
+				conn.sessions.delete(pageSession);
+				this.#emit(
+					conn,
+					"Target.detachedFromTarget",
+					{ sessionId: pageSession, targetId: pageTargetId(ref.tabId) },
+					sessionId,
+				);
+			}
+		}
 	}
 
 	/** Connections currently holding any session on a tab. */
